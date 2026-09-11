@@ -24,11 +24,15 @@ __pycache__/
 data/*
 !data/.gitkeep
 *.db
+*.db.bak
+*.bak
 *.db-shm
 *.db-wal
 *.sqlite
 *.sqlite3
 *.log
+*.ses
+:memory:*
 
 # AI / IDE Internal State
 .fixo/
@@ -37,6 +41,8 @@ graphify-out/
 context/
 .arch/
 .claude/
+.agents/
+skills-lock.json
 
 # Certificates & Secrets
 *.pem
@@ -50,6 +56,8 @@ dist/
 frontend/dist/
 .vite/
 frontend/.vite/
+helpers/fixo_ear
+spike/
 
 # Operating System & Editors
 .DS_Store
@@ -58,3 +66,4 @@ frontend/.vite/
 .vscode/
 .idea/
 .zed/
+

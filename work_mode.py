@@ -9,15 +9,22 @@ from a rolling transcript managed by JARVIS.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import shutil
+import time
 from pathlib import Path
+from typing import Optional
+
+import psutil
 
 log = logging.getLogger("jarvis.work_mode")
 
-SESSION_FILE = Path(__file__).parent / "data" / "active_session.json"
+DATA_DIR = Path(__file__).parent / "data"
+SESSION_FILE = DATA_DIR / "active_session.json"
+SESSIONS_DIR = DATA_DIR / "sessions"
 DEFAULT_OPENCODE_MODEL = os.getenv("OPENCODE_MODEL", "openai/gpt-5.1-codex-mini")
 DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:14b")
 
@@ -417,3 +424,191 @@ def is_casual_question(text: str) -> bool:
         return True
 
     return any(p in t for p in casual_patterns)
+
+
+def create_session_tracker(
+    session_id: str,
+    project_name: str,
+    project_dir: str,
+    dispatch_id: int | None = None,
+    engine_name: str = "opencode",
+) -> Path:
+    """Create session metadata and heartbeat records in data/sessions/."""
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    meta_path = SESSIONS_DIR / f"{session_id}.meta.json"
+    meta_data = {
+        "session_id": session_id,
+        "project_name": project_name,
+        "project_dir": project_dir,
+        "dispatch_id": dispatch_id,
+        "engine_name": engine_name,
+        "started_at": time.time(),
+        "status": "running",
+        "last_heartbeat": time.time(),
+    }
+    meta_path.write_text(json.dumps(meta_data, indent=2))
+
+    hb_path = SESSIONS_DIR / f"{session_id}.heartbeat"
+    hb_path.touch()
+    return meta_path
+
+
+def wrap_command_with_lifecycle(
+    command: str,
+    session_id: str,
+    project_dir: str,
+    dispatch_id: int | None = None,
+    project_name: str = "",
+) -> str:
+    """Wrap a command for execution inside Terminal or subprocess with PID and heartbeat tracking."""
+    p_name = project_name or Path(project_dir).name
+    create_session_tracker(session_id, p_name, project_dir, dispatch_id)
+
+    sess_dir_str = str(SESSIONS_DIR.resolve())
+
+    wrapper = (
+        f"mkdir -p '{sess_dir_str}' && "
+        f"echo $$ > '{sess_dir_str}/{session_id}.pid' && "
+        f"(while kill -0 $$ 2>/dev/null; do touch '{sess_dir_str}/{session_id}.heartbeat'; sleep 2; done) & _HB_PID=$! && "
+        f"trap 'kill $_HB_PID 2>/dev/null' EXIT; "
+        f"{command}; _EX=$?; "
+        f"echo $_EX > '{sess_dir_str}/{session_id}.exit'; "
+        f"kill $_HB_PID 2>/dev/null; "
+        f"exit $_EX"
+    )
+    return wrapper
+
+
+class SessionWatcher:
+    """Watches active work mode sessions for PID liveness and heartbeat staleness."""
+
+    def __init__(self, check_interval: float = 2.5):
+        self.check_interval = check_interval
+        self._running = False
+        self._task: Optional[asyncio.Task] = None
+        self._listeners = []
+
+    def add_listener(self, callback):
+        """Add a callback for session state changes: callback(session_info: dict)."""
+        self._listeners.append(callback)
+
+    def check_all_sessions(self) -> list[dict]:
+        """Inspect all session records and update status in dispatch_registry and metadata."""
+        if not SESSIONS_DIR.exists():
+            return []
+
+        from dispatch_registry import DispatchRegistry
+        registry = DispatchRegistry()
+
+        updated_sessions = []
+        now = time.time()
+
+        for meta_file in list(SESSIONS_DIR.glob("*.meta.json")):
+            try:
+                data = json.loads(meta_file.read_text())
+                session_id = data["session_id"]
+                current_status = data.get("status", "running")
+
+                # Skip already finished states
+                if current_status in ("completed", "failed", "killed", "ended"):
+                    continue
+
+                pid_file = SESSIONS_DIR / f"{session_id}.pid"
+                hb_file = SESSIONS_DIR / f"{session_id}.heartbeat"
+                exit_file = SESSIONS_DIR / f"{session_id}.exit"
+
+                new_status = current_status
+                pid = None
+
+                if pid_file.exists():
+                    try:
+                        pid = int(pid_file.read_text().strip())
+                    except Exception:
+                        pid = None
+
+                if pid is not None:
+                    is_alive = False
+                    try:
+                        if psutil.pid_exists(pid):
+                            proc = psutil.Process(pid)
+                            is_alive = proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        is_alive = False
+
+                    if is_alive:
+                        # Check heartbeat freshness
+                        if hb_file.exists():
+                            mtime = hb_file.stat().st_mtime
+                            if now - mtime > 30.0:
+                                new_status = "stalled"
+                            else:
+                                new_status = "running"
+                        else:
+                            new_status = "running"
+                    else:
+                        # Process has exited
+                        if exit_file.exists():
+                            try:
+                                code = int(exit_file.read_text().strip())
+                                new_status = "completed" if code == 0 else "failed"
+                            except Exception:
+                                new_status = "completed"
+                        else:
+                            # Process died without writing exit code (e.g. Terminal window closed / killed)
+                            new_status = "killed"
+                else:
+                    # No PID file yet; check how long it's been running
+                    if now - data.get("started_at", now) > 15.0:
+                        new_status = "killed"
+
+                if new_status != current_status:
+                    data["status"] = new_status
+                    data["updated_at"] = now
+                    meta_file.write_text(json.dumps(data, indent=2))
+
+                    dispatch_id = data.get("dispatch_id")
+                    if dispatch_id:
+                        registry.update_status(dispatch_id, new_status)
+
+                    log.info(f"Session {session_id} state changed: {current_status} -> {new_status}")
+                    updated_sessions.append(data)
+
+                    for listener in self._listeners:
+                        try:
+                            if inspect.iscoroutinefunction(listener):
+                                asyncio.create_task(listener(data))
+                            else:
+                                listener(data)
+                        except Exception as e:
+                            log.warning(f"Listener notification error: {e}")
+
+            except Exception as exc:
+                log.debug(f"Error checking session {meta_file}: {exc}")
+
+        return updated_sessions
+
+    async def _run_loop(self):
+        while self._running:
+            try:
+                self.check_all_sessions()
+            except Exception as e:
+                log.debug(f"SessionWatcher loop error: {e}")
+            await asyncio.sleep(self.check_interval)
+
+    def start(self):
+        if not self._running:
+            self._running = True
+            self._task = asyncio.create_task(self._run_loop())
+            log.info("SessionWatcher started")
+
+    def stop(self):
+        if self._running:
+            self._running = False
+            if self._task:
+                self._task.cancel()
+                self._task = None
+            log.info("SessionWatcher stopped")
+
+
+session_watcher = SessionWatcher()
+

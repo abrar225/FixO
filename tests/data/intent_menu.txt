@@ -1,0 +1,66 @@
+# FixO intent acceptance menu (Phase 3.6) — "utterance | expected_intent"
+# expected_intent uses router intents; "regex:<action>" means Tier 0 must catch it.
+# All expectations validated against actual detect_action_fast behavior.
+open terminal | open_terminal
+close spotify | regex:close_app
+open spotify | regex:open_app
+pause the music | regex:spotify
+play jazz | spotify
+next track | regex:spotify
+what is on my calendar | regex:check_calendar
+when is my next meeting | regex:check_calendar
+check my unread mail | regex:check_mail
+any emails from Sarah | regex:check_mail
+what is on my screen | describe_screen
+how is the portfolio build going | check_dispatch
+what are my open tasks | check_tasks
+remind me to call the dentist tomorrow | schedule
+schedule lunch with Anna at noon | regex:schedule
+how do I get to the airport | maps
+flights to Dubai next week | regex:flights
+search for rust async patterns | regex:browse
+deep research into quantum error correction | regex:research
+what is the weather | regex:weather
+go to sleep | regex:sleep
+wake up | regex:wake
+open the downloads folder | regex:open_folder
+open brave | regex:open_app
+launch visual studio code | regex:open_app
+quit brave | regex:close_app
+tell me a joke about butlers | conversation
+who are you | conversation
+what can you do | conversation
+thanks a lot | conversation
+good morning | conversation
+what do you think about remote work | conversation
+remind me where I parked | conversation
+build a React landing page for my portfolio | conversation
+fix the bug in the login component | conversation
+refactor the API integration module | conversation
+run the test suite | conversation
+commit the changes | conversation
+what time is it | conversation
+read my last note | conversation
+create a note called shopping list | conversation
+play Bohemian Rhapsody on Spotify | regex:spotify
+open WhatsApp | regex:whatsapp
+close WhatsApp | regex:close_app
+show recent builds | check_dispatch
+check the build status | check_dispatch
+set a task to review the pull request | conversation
+remember that I prefer TypeScript | conversation
+what did I ask you last | conversation
+speak slower please | conversation
+never mind | conversation
+open calculator | regex:open_app
+close calculator | regex:close_app
+what is my next appointment | check_calendar
+search flights to London | regex:flights
+route me to the office | regex:maps
+browse github trending | regex:browse
+research large language models in 2026 | regex:research
+mute the music | spotify
+unmute the music | spotify
+watch the portfolio build | watch
+keep an eye on Jarvis | watch
+tell me when the build is green | watch

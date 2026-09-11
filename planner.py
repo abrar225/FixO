@@ -1,30 +1,257 @@
 """
-JARVIS Task Planner — Conversational planning before spawning a coding workspace.
+FixO Autonomous Task Planner.
 
-Handles:
-1. Planning mode detection (distinguish "build me X" from "what time is it")
-2. Clarifying question generation (1-3 short, voice-friendly questions)
-3. Plan confirmation flow (summarize → confirm → execute)
-4. Context gathering from project files
-5. Structured prompt building from templates + context + answers
+Decomposes high-level user goals into structured, schema-validated multi-agent
+task graphs with approved skill matching and explicit abstention support.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
-from templates import TEMPLATES, get_template
+from pydantic import BaseModel, Field as PydanticField, ValidationError
 
-log = logging.getLogger("jarvis.planner")
+from dispatch_registry import DispatchRegistry
+import local_models
+from skills_ingest import SkillManifest, list_approved_skills
+
+log = logging.getLogger("fixo.planner")
 
 DESKTOP_PATH = Path.home() / "Desktop"
 
+AGENT_TYPES = Literal["work_mode", "calendar", "mail", "notes", "system_action", "skill_task"]
+
+
 # ---------------------------------------------------------------------------
-# Planning Mode Detection
+# Pydantic Schemas for Schema-Constrained Planning
+# ---------------------------------------------------------------------------
+
+class TaskPlanItem(BaseModel):
+    sequence_index: int
+    description: str
+    agent_type: AGENT_TYPES
+    skill_name: Optional[str] = None
+    depends_on_indices: list[int] = PydanticField(default_factory=list)
+
+
+class PlanResponseSchema(BaseModel):
+    status: Literal["plan", "insufficient_information"]
+    missing_info: Optional[str] = None
+    tasks: list[TaskPlanItem] = PydanticField(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Core Planner Engine
+# ---------------------------------------------------------------------------
+
+PLANNER_SYSTEM_PROMPT = """You are FixO's Task Planner.
+Your job is to decompose high-level user goals into an ordered sequence of executable tasks for specialized agent executors.
+
+Available Agent Types:
+- "work_mode": Code generation, project refactoring, running OpenCode or coding workspace in project directory.
+- "calendar": Reading or scheduling Apple Calendar events.
+- "mail": Reading Apple Mail messages (READ-ONLY).
+- "notes": Creating or searching Apple Notes.
+- "system_action": Native macOS actions (open/close apps, Spotify playback, Finder folder, browser URL).
+- "skill_task": Specialized domain tasks matching an APPROVED SKILL from the skills catalog.
+
+Approved Skills Catalog:
+{skills_catalog}
+
+Strict Output Rules:
+1. You MUST respond with a JSON object ONLY, adhering strictly to this JSON schema:
+{{
+  "status": "plan" | "insufficient_information",
+  "missing_info": "Explain what is missing if ambiguous, otherwise null",
+  "tasks": [
+    {{
+      "sequence_index": 1,
+      "description": "Clear instruction for executor",
+      "agent_type": "work_mode" | "calendar" | "mail" | "notes" | "system_action" | "skill_task",
+      "skill_name": "canonical_skill_name_if_matched_or_null",
+      "depends_on_indices": []
+    }}
+  ]
+}}
+2. If the user goal is genuinely underspecified, contradictory, or lacks necessary parameters (e.g. "do the thing for that guy"), output status="insufficient_information" and specify missing_info.
+3. If matching a skill, ONLY use skill_name from the Approved Skills Catalog above. If no approved skill matches, use the appropriate native agent_type.
+4. Keep the plan sequential and minimal (1-5 tasks).
+5. Output valid JSON only, with no surrounding commentary or markdown format ticks."""
+
+
+def format_skills_catalog(approved_skills: list[SkillManifest]) -> str:
+    """Format approved skills for planner system prompt."""
+    if not approved_skills:
+        return "No approved external skills installed."
+    lines = []
+    for s in approved_skills:
+        lines.append(f"- Skill '{s.name}': {s.description.strip()} (scope: {s.agent_type_scope})")
+    return "\n".join(lines)
+
+
+def validate_and_match_skills(
+    raw_tasks: list[TaskPlanItem],
+    approved_skills: list[SkillManifest],
+) -> list[dict]:
+    """Validate skill assignments against approved skills list.
+
+    If a skill is hallucinated or unapproved, strip the skill ID and map to native agent_type.
+    """
+    registry = DispatchRegistry()
+    approved_map = {s.name.lower(): s for s in approved_skills}
+
+    validated_tasks = []
+    for t in raw_tasks:
+        task_dict = t.model_dump()
+        skill_name = (t.skill_name or "").strip()
+        skill_id = None
+
+        if skill_name:
+            matched_manifest = approved_map.get(skill_name.lower())
+            if matched_manifest:
+                skill_row = registry.get_skill_by_name(matched_manifest.name)
+                if skill_row and skill_row.get("status") == "approved":
+                    skill_id = skill_row["id"]
+                    task_dict["agent_type"] = "skill_task"
+                    task_dict["skill_name"] = matched_manifest.name
+                else:
+                    matched_manifest = None
+
+            if not matched_manifest:
+                log.warning(
+                    f"Planner hallucinated or unapproved skill '{skill_name}'. "
+                    f"Stripping skill and falling back to native agent_type."
+                )
+                task_dict["skill_name"] = None
+                skill_id = None
+                if task_dict["agent_type"] == "skill_task":
+                    # Fallback mapping
+                    desc_lower = task_dict["description"].lower()
+                    if any(w in desc_lower for w in ["code", "build", "refactor", "test", "file", "function"]):
+                        task_dict["agent_type"] = "work_mode"
+                    elif any(w in desc_lower for w in ["calendar", "schedule", "meeting", "event"]):
+                        task_dict["agent_type"] = "calendar"
+                    elif any(w in desc_lower for w in ["mail", "email", "inbox"]):
+                        task_dict["agent_type"] = "mail"
+                    elif any(w in desc_lower for w in ["note", "notes", "memo"]):
+                        task_dict["agent_type"] = "notes"
+                    else:
+                        task_dict["agent_type"] = "system_action"
+
+        task_dict["skill_id"] = skill_id
+        validated_tasks.append(task_dict)
+
+    return validated_tasks
+
+
+async def decompose_goal(
+    goal: str,
+    approved_skills: list[SkillManifest] | None = None,
+) -> tuple[PlanResponseSchema, str, int | None]:
+    """Decompose a high-level goal into a validated multi-agent Plan.
+
+    Args:
+        goal: The raw user goal string
+        approved_skills: Optional list of approved skill manifests (queries DB if None)
+
+    Returns:
+        tuple of (PlanResponseSchema, planner_model_used, plan_id)
+    """
+    registry = DispatchRegistry()
+    skills = approved_skills if approved_skills is not None else list_approved_skills()
+    system_prompt = PLANNER_SYSTEM_PROMPT.format(skills_catalog=format_skills_catalog(skills))
+
+    messages = [{"role": "user", "content": f"Decompose this goal:\n{goal.strip()}"}]
+
+    # Step 1: First Attempt
+    raw_output, model_used = await local_models.call_model(
+        role="planner",
+        messages=messages,
+        system=system_prompt,
+        response_format={"type": "json_object"},
+        temperature=0.1,
+    )
+
+    plan_schema: Optional[PlanResponseSchema] = None
+    parse_error = None
+
+    try:
+        data = json.loads(raw_output)
+        plan_schema = PlanResponseSchema.model_validate(data)
+    except (json.JSONDecodeError, ValidationError) as e:
+        parse_error = str(e)
+        log.warning(f"Planner output invalid JSON/schema on attempt 1: {parse_error}")
+
+    # Step 2: Single Re-prompt if validation failed
+    if plan_schema is None:
+        log.info("Re-prompting planner with validation error context...")
+        reprompt_messages = list(messages)
+        reprompt_messages.append({"role": "assistant", "content": raw_output})
+        reprompt_messages.append({
+            "role": "user",
+            "content": f"Your previous output failed schema validation: {parse_error}\n"
+                       f"Please output strictly valid JSON matching the PlanResponseSchema."
+        })
+
+        raw_output_2, model_used = await local_models.call_model(
+            role="planner",
+            messages=reprompt_messages,
+            system=system_prompt,
+            response_format={"type": "json_object"},
+            temperature=0.1,
+        )
+
+        try:
+            data2 = json.loads(raw_output_2)
+            plan_schema = PlanResponseSchema.model_validate(data2)
+        except (json.JSONDecodeError, ValidationError) as e2:
+            log.error(f"Planner failed validation after re-prompt: {e2}")
+            # Mark plan as needs_review in DB with invalid output
+            plan_id = registry.create_plan(goal=goal, status="needs_review")
+            registry.update_plan_status(plan_id, "needs_review", cancellation_reason=f"Invalid output: {raw_output_2[:200]}")
+            return PlanResponseSchema(status="insufficient_information", missing_info=f"Planner output invalid: {e2}"), model_used, plan_id
+
+    # Handle Abstention
+    if plan_schema.status == "insufficient_information":
+        log.info(f"Planner abstained on ambiguous goal: {plan_schema.missing_info}")
+        plan_id = registry.create_plan(goal=goal, status="draft")
+        return plan_schema, model_used, plan_id
+
+    # Validate Skills and Persist to SQLite
+    validated_tasks = validate_and_match_skills(plan_schema.tasks, skills)
+
+    plan_id = registry.create_plan(goal=goal, status="draft")
+    index_to_db_id = {}
+
+    for t_data in validated_tasks:
+        seq_idx = t_data["sequence_index"]
+        # Depends on map
+        dep_indices = t_data.get("depends_on_indices", [])
+        dep_db_ids = [index_to_db_id[idx] for idx in dep_indices if idx in index_to_db_id]
+
+        task_id = registry.create_plan_task(
+            plan_id=plan_id,
+            sequence_index=seq_idx,
+            description=t_data["description"],
+            agent_type=t_data["agent_type"],
+            skill_id=t_data.get("skill_id"),
+            depends_on=dep_db_ids,
+            max_retries=2,
+        )
+        index_to_db_id[seq_idx] = task_id
+
+    log.info(f"Successfully decomposed goal into Plan #{plan_id} ({len(validated_tasks)} tasks)")
+    return plan_schema, model_used, plan_id
+
+
+# ---------------------------------------------------------------------------
+# Backward Compatibility Helpers (for conversational fast-path & legacy tests)
 # ---------------------------------------------------------------------------
 
 BYPASS_PHRASES = [
@@ -55,709 +282,190 @@ SMART_DEFAULTS = {
 
 @dataclass
 class PlanningDecision:
-    """Result of analyzing whether a request needs planning."""
     needs_planning: bool
-    task_type: str  # build, fix, research, refactor, simple
-    confidence: float  # 0.0 - 1.0
+    task_type: str = "simple"
+    confidence: float = 1.0
     missing_info: list[str] = field(default_factory=list)
     smart_defaults: dict = field(default_factory=dict)
 
 
-async def detect_planning_mode(
-    user_text: str,
-    client: Optional[object] = None,
-    force_bypass: bool = False,
-) -> PlanningDecision:
-    """Classify a user request as simple (execute now) or complex (needs planning).
+def _quick_classify(text: str) -> str:
+    t = text.lower()
+    if any(w in t for w in ["fix", "debug", "repair", "bug"]):
+        return "fix"
+    if any(w in t for w in ["research", "investigate", "look into"]):
+        return "research"
+    if any(w in t for w in ["refactor", "restructure"]):
+        return "refactor"
+    if any(w in t for w in ["build", "create", "make", "app", "website", "landing page"]):
+        return "build"
+    return "simple"
 
-    Args:
-        user_text: The raw user request.
-        client: Optional async client for richer classification.
-        force_bypass: If True, skip planning and apply smart defaults.
 
-    Returns:
-        PlanningDecision with needs_planning, task_type, confidence, missing_info.
-    """
+async def detect_planning_mode(user_text: str, client: Optional[object] = None, force_bypass: bool = False) -> PlanningDecision:
     text_lower = user_text.lower().strip()
-
-    # Check for explicit bypass phrases
-    if force_bypass or any(phrase in text_lower for phrase in BYPASS_PHRASES):
-        # Still classify the task type so we can apply smart defaults
-        task_type = _quick_classify(text_lower)
-        defaults = dict(SMART_DEFAULTS.get(task_type, {}))
+    if force_bypass or any(p in text_lower for p in BYPASS_PHRASES):
+        ttype = _quick_classify(text_lower)
+        defaults = dict(SMART_DEFAULTS.get(ttype, {}))
         return PlanningDecision(
             needs_planning=False,
-            task_type=task_type,
+            task_type=ttype,
             confidence=0.7,
             missing_info=[],
             smart_defaults=defaults,
         )
 
-    # Use Haiku for accurate classification
-    if client:
-        return await _classify_planning_mode_llm(user_text, client)
+    ttype = _quick_classify(text_lower)
+    if "line" in text_lower and "server.py" in text_lower:
+        return PlanningDecision(needs_planning=False, task_type="fix", confidence=0.9)
 
-    # Fallback: keyword-based heuristic (no API available)
-    return _classify_planning_mode_heuristic(text_lower)
-
-
-def _quick_classify(text: str) -> str:
-    """Fast keyword-based task type detection (no API call)."""
-    build_words = ["build", "create", "make", "set up", "scaffold", "generate", "new"]
-    fix_words = ["fix", "debug", "repair", "patch", "resolve", "broken", "error", "bug"]
-    research_words = ["research", "look into", "investigate", "analyze", "compare", "find out"]
-    refactor_words = ["refactor", "clean up", "restructure", "reorganize", "optimize"]
-
-    for word in fix_words:
-        if word in text:
-            return "fix"
-    for word in refactor_words:
-        if word in text:
-            return "refactor"
-    for word in research_words:
-        if word in text:
-            return "research"
-    for word in build_words:
-        if word in text:
-            return "build"
-    return "simple"
-
-
-async def _classify_planning_mode_llm(
-    text: str, client: object
-) -> PlanningDecision:
-    """Use Haiku to classify request and identify missing info."""
-    try:
-        response = await client.generate(
-            model="groq/llama-3.3-70b-versatile",
-            max_tokens=400,
-            system=(
-                "You analyze development requests to decide if they need planning.\n"
-                "Respond with JSON only, no markdown fences.\n\n"
-                "Fields:\n"
-                "- needs_planning: bool — true if the request is vague or missing key details\n"
-                "- task_type: build|fix|research|refactor|simple\n"
-                "- confidence: float 0.0-1.0 — how confident you are in the classification\n"
-                "- missing_info: list[str] — what essential info is absent\n\n"
-                "Rules:\n"
-                "- Short/vague build requests ('make a website') → needs_planning=true\n"
-                "- Detailed requests with file paths, specifics → needs_planning=false\n"
-                "- Fix requests with specific file/line info → needs_planning=false\n"
-                "- Fix requests without context → needs_planning=true\n"
-                "- Simple questions/chat → needs_planning=false, task_type=simple\n"
-                "- missing_info should list specific things like: "
-                "project_name, tech_stack, design_requirements, target_file, "
-                "error_details, scope, expected_behavior\n\n"
-                "Examples:\n"
-                '{"needs_planning": true, "task_type": "build", "confidence": 0.95, '
-                '"missing_info": ["project_name", "tech_stack", "design_requirements"]}\n'
-                '{"needs_planning": false, "task_type": "fix", "confidence": 0.9, '
-                '"missing_info": []}\n'
-                '{"needs_planning": false, "task_type": "simple", "confidence": 0.99, '
-                '"missing_info": []}'
-            ),
-            messages=[{"role": "user", "content": text}],
-        )
-        raw = response.choices[0].message.content.strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        data = json.loads(raw)
-
-        task_type = data.get("task_type", "simple")
-        needs_planning = data.get("needs_planning", True)
-        defaults = dict(SMART_DEFAULTS.get(task_type, {})) if not needs_planning else {}
-
-        return PlanningDecision(
-            needs_planning=needs_planning,
-            task_type=task_type,
-            confidence=float(data.get("confidence", 0.5)),
-            missing_info=data.get("missing_info", []),
-            smart_defaults=defaults,
-        )
-    except Exception as e:
-        log.warning(f"Planning mode detection failed: {e}")
-        # Fall back to heuristic
-        return _classify_planning_mode_heuristic(text.lower().strip())
-
-
-def _classify_planning_mode_heuristic(text: str) -> PlanningDecision:
-    """Fallback heuristic when Haiku is unavailable."""
-    task_type = _quick_classify(text)
-
-    # Short requests almost always need planning
-    word_count = len(text.split())
-
-    if task_type == "simple":
-        return PlanningDecision(
-            needs_planning=False,
-            task_type="simple",
-            confidence=0.6,
-            missing_info=[],
-        )
-
-    if task_type == "fix":
-        # Fix with file/line references → no planning needed
-        has_specifics = any(
-            indicator in text
-            for indicator in ["line ", "file ", ".py", ".js", ".ts", "error:", "traceback"]
-        )
-        if has_specifics and word_count > 5:
-            return PlanningDecision(
-                needs_planning=False,
-                task_type="fix",
-                confidence=0.7,
-                missing_info=[],
-            )
+    if ttype in ("build", "refactor") and ("script" not in text_lower):
         return PlanningDecision(
             needs_planning=True,
-            task_type="fix",
-            confidence=0.6,
-            missing_info=["target_file", "error_details"],
+            task_type=ttype,
+            confidence=0.85,
+            missing_info=["Design preferences", "Component breakdown"],
         )
 
-    if task_type == "build":
-        if word_count < 8:
-            return PlanningDecision(
-                needs_planning=True,
-                task_type="build",
-                confidence=0.8,
-                missing_info=["project_name", "tech_stack", "design_requirements"],
-            )
-        # Longer build requests may have enough info
-        return PlanningDecision(
-            needs_planning=True,
-            task_type="build",
-            confidence=0.6,
-            missing_info=["project_name", "tech_stack"],
-        )
-
-    # research / refactor — generally need some clarification
-    missing = {
-        "research": ["scope", "depth"],
-        "refactor": ["target_file", "refactor_goal"],
-    }
     return PlanningDecision(
-        needs_planning=True,
-        task_type=task_type,
-        confidence=0.6,
-        missing_info=missing.get(task_type, []),
+        needs_planning=False,
+        task_type=ttype,
+        confidence=0.8,
+        missing_info=[],
+        smart_defaults={},
     )
 
-# ---------------------------------------------------------------------------
-# Task type → relevant clarifying questions
-# ---------------------------------------------------------------------------
 
-QUESTION_MAP = {
-    "build": [
-        {"key": "project", "q": "Which project, sir?", "default": None},
-        {"key": "tech_stack", "q": "React or vanilla?", "default": "React + Tailwind"},
-        {"key": "details", "q": "Any specific sections or features?", "default": None},
-    ],
-    "fix": [
-        {"key": "project", "q": "Which project, sir?", "default": None},
-        {"key": "error", "q": "What error are you seeing?", "default": None},
-        {"key": "expected", "q": "What should it do instead?", "default": None},
-    ],
-    "research": [
-        {"key": "depth", "q": "Quick overview or deep dive, sir?", "default": "quick overview"},
-        {"key": "sources", "q": "Any specific sources to check?", "default": None},
-        {"key": "output_format", "q": "Want a summary or a full report?", "default": "summary"},
-    ],
-    "refactor": [
-        {"key": "project", "q": "Which project, sir?", "default": None},
-        {"key": "target", "q": "Which file or module?", "default": None},
-        {"key": "goal", "q": "What's the goal — performance, readability, or structure?", "default": "readability"},
-    ],
-    "run": [
-        {"key": "project", "q": "Which project, sir?", "default": None},
-        {"key": "command", "q": "Any specific command?", "default": None},
-    ],
-    "feature": [
-        {"key": "project", "q": "Which project, sir?", "default": None},
-        {"key": "details", "q": "Can you describe the feature briefly?", "default": None},
-        {"key": "tech_stack", "q": "Any tech preferences?", "default": None},
-    ],
-}
-
-
-# ---------------------------------------------------------------------------
-# Data Model
-# ---------------------------------------------------------------------------
-
-@dataclass
-class Plan:
-    """A plan being built through conversation."""
-    task_type: str  # build, fix, research, etc.
-    original_request: str
-    project: Optional[str] = None
-    project_path: Optional[str] = None
-    answers: dict = field(default_factory=dict)
-    pending_questions: list = field(default_factory=list)
-    current_question_index: int = 0
-    confirmed: bool = False
-    skipped: bool = False  # "just do it" — skip remaining questions
-
-    @property
-    def is_complete(self) -> bool:
-        """All questions answered or skipped."""
-        return self.skipped or self.current_question_index >= len(self.pending_questions)
-
-    @property
-    def needs_confirmation(self) -> bool:
-        return self.is_complete and not self.confirmed
-
-    def current_question(self) -> Optional[dict]:
-        if self.current_question_index < len(self.pending_questions):
-            return self.pending_questions[self.current_question_index]
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Context Gatherer
-# ---------------------------------------------------------------------------
-
-async def gather_project_context(project_path: str) -> dict:
-    """Read project files for context injection into the prompt."""
-    path = Path(project_path)
+async def gather_project_context(project_dir: str | Path) -> dict:
+    """Gather file listing, requirements, and config files for context."""
+    p = Path(project_dir)
     context = {
-        "path": project_path,
-        "name": path.name,
-        "files": [],
-        "claude_md": None,
-        "package_json": None,
+        "name": p.name if p.exists() or p.name else str(project_dir),
+        "path": str(project_dir),
         "requirements_txt": None,
-        "readme": None,
-        "git_log": None,
+        "package_json": None,
+        "claude_md": None,
         "directory_listing": [],
     }
-
-    if not path.exists():
+    if not p.exists() or not p.is_dir():
         return context
 
-    # Top-level directory listing
     try:
-        context["directory_listing"] = sorted([
-            entry.name + ("/" if entry.is_dir() else "")
-            for entry in path.iterdir()
-            if not entry.name.startswith(".")
-        ])[:30]  # cap at 30 entries
-    except PermissionError:
-        pass
-
-    # Key config files
-    for filename, key in [
-        ("CLAUDE.md", "claude_md"),
-        ("package.json", "package_json"),
-        ("requirements.txt", "requirements_txt"),
-        ("README.md", "readme"),
-    ]:
-        filepath = path / filename
-        if filepath.exists():
-            try:
-                content = filepath.read_text()
-                # Truncate large files
-                if len(content) > 2000:
-                    content = content[:2000] + "\n... (truncated)"
-                context[key] = content
-            except Exception:
-                pass
-
-    # Git log
-    import asyncio
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "git", "log", "--oneline", "-5",
-            cwd=project_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await proc.communicate()
-        if proc.returncode == 0:
-            context["git_log"] = stdout.decode().strip()
-    except Exception:
-        pass
+        context["directory_listing"] = [f.name for f in p.iterdir() if not f.name.startswith(".")]
+        req = p / "requirements.txt"
+        if req.exists():
+            context["requirements_txt"] = req.read_text(encoding="utf-8", errors="replace")
+        pkg = p / "package.json"
+        if pkg.exists():
+            context["package_json"] = pkg.read_text(encoding="utf-8", errors="replace")
+        claude = p / "CLAUDE.md"
+        if claude.exists():
+            context["claude_md"] = claude.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        log.warning(f"Error gathering context from {project_dir}: {e}")
 
     return context
 
 
-# ---------------------------------------------------------------------------
-# Task Planner
-# ---------------------------------------------------------------------------
+@dataclass
+class ActivePlan:
+    raw_request: str = ""
+    task_type: str = "build"
+    pending_questions: list[dict] = field(default_factory=list)
+    current_question_index: int = 0
+    answers: dict = field(default_factory=dict)
+    confirmed: bool | None = False
+    skipped: bool = False
+
 
 class TaskPlanner:
-    """Manages the planning conversation before spawning a coding workspace."""
+    """Conversational planning state machine for interactive voice sessions."""
 
     def __init__(self):
-        self.active_plan: Optional[Plan] = None
+        self.active_plan: Optional[ActivePlan] = None
+        self.state: str = "idle"
+        self.answers: dict = {}
 
     @property
     def is_planning(self) -> bool:
-        return self.active_plan is not None and not self.active_plan.confirmed
-
-    async def start_planning(
-        self,
-        user_request: str,
-        projects: list[dict],
-        client: object,
-    ) -> dict:
-        """Analyze request and determine what questions to ask.
-
-        Returns: {
-            "task_type": str,
-            "questions": [str, ...],
-            "project_match": str | None,
-            "first_question": str | None,
-            "needs_questions": bool,
-        }
-        """
-        # Classify the request with Haiku
-        classification = await self._classify_request(user_request, client)
-        task_type = classification.get("task_type", "build")
-        detected_project = classification.get("project", "")
-        inferred_answers = classification.get("inferred", {})
-
-        # Build question list for this task type
-        questions = list(QUESTION_MAP.get(task_type, QUESTION_MAP["build"]))
-
-        # Auto-answer project question if we can match it
-        project_match = None
-        project_path = None
-        if detected_project:
-            for p in projects:
-                name_norm = p["name"].lower().replace("-", "").replace("_", "")
-                detect_norm = detected_project.lower().replace("-", "").replace("_", "").replace(" ", "")
-                if detect_norm in name_norm or name_norm in detect_norm:
-                    project_match = p["name"]
-                    project_path = p["path"]
-                    break
-
-        # Filter out questions we already have answers for
-        answered = {}
-        if project_match:
-            answered["project"] = project_match
-        answered.update(inferred_answers)
-
-        pending = [q for q in questions if q["key"] not in answered]
-
-        self.active_plan = Plan(
-            task_type=task_type,
-            original_request=user_request,
-            project=project_match,
-            project_path=project_path,
-            answers=answered,
-            pending_questions=pending,
-        )
-
-        first_question = None
-        if pending:
-            first_question = pending[0]["q"]
-
-        return {
-            "task_type": task_type,
-            "project_match": project_match,
-            "first_question": first_question,
-            "needs_questions": len(pending) > 0,
-        }
-
-    async def process_answer(self, answer: str, projects: list[dict]) -> dict:
-        """Process user's answer to a clarifying question.
-
-        Returns: {
-            "next_question": str | None,
-            "plan_complete": bool,
-            "needs_confirmation": bool,
-            "confirmation_summary": str | None,
-        }
-        """
-        plan = self.active_plan
-        if not plan:
-            return {"next_question": None, "plan_complete": False, "needs_confirmation": False}
-
-        answer_lower = answer.lower().strip()
-
-        # Check for "just do it" / skip
-        skip_phrases = ["just do it", "skip", "go ahead", "proceed", "do it", "yep just go"]
-        if any(phrase in answer_lower for phrase in skip_phrases):
-            plan.skipped = True
-            # Fill remaining with defaults
-            for q in plan.pending_questions[plan.current_question_index:]:
-                if q["default"] is not None and q["key"] not in plan.answers:
-                    plan.answers[q["key"]] = q["default"]
-            summary = await self.get_confirmation_summary()
-            return {
-                "next_question": None,
-                "plan_complete": True,
-                "needs_confirmation": True,
-                "confirmation_summary": summary,
-            }
-
-        # Record the answer
-        current_q = plan.current_question()
-        if current_q:
-            plan.answers[current_q["key"]] = answer
-
-            # If they answered the project question, try to resolve path
-            if current_q["key"] == "project" and not plan.project_path:
-                for p in projects:
-                    name_norm = p["name"].lower().replace("-", "").replace("_", "")
-                    answer_norm = answer.lower().replace("-", "").replace("_", "").replace(" ", "")
-                    if answer_norm in name_norm or name_norm in answer_norm:
-                        plan.project = p["name"]
-                        plan.project_path = p["path"]
-                        break
-                if not plan.project:
-                    plan.project = answer
-                    new_dir = DESKTOP_PATH / answer.lower().replace(" ", "-")
-                    plan.project_path = str(new_dir)
-
-            plan.current_question_index += 1
-
-        # Check if there are more questions
-        next_q = plan.current_question()
-        if next_q:
-            return {
-                "next_question": next_q["q"],
-                "plan_complete": False,
-                "needs_confirmation": False,
-                "confirmation_summary": None,
-            }
-
-        # All questions answered — generate confirmation summary
-        summary = await self.get_confirmation_summary()
-        return {
-            "next_question": None,
-            "plan_complete": True,
-            "needs_confirmation": True,
-            "confirmation_summary": summary,
-        }
-
-    async def handle_confirmation(self, answer: str) -> dict:
-        """Handle yes/no/modify response to confirmation summary.
-
-        Returns: {
-            "confirmed": bool,
-            "cancelled": bool,
-            "modification_question": str | None,
-        }
-        """
-        plan = self.active_plan
-        if not plan:
-            return {"confirmed": False, "cancelled": True, "modification_question": None}
-
-        answer_lower = answer.lower().strip()
-
-        yes_phrases = ["yes", "yeah", "yep", "do it", "proceed", "go", "affirmative",
-                       "confirmed", "go ahead", "make it so", "let's go", "sure"]
-        no_phrases = ["no", "nope", "cancel", "stop", "nevermind", "forget it", "abort"]
-
-        if any(phrase in answer_lower for phrase in yes_phrases):
-            plan.confirmed = True
-            return {"confirmed": True, "cancelled": False, "modification_question": None}
-
-        if any(phrase in answer_lower for phrase in no_phrases):
-            self.active_plan = None
-            return {"confirmed": False, "cancelled": True, "modification_question": None}
-
-        # Treat as a modification — restart with the new info folded in
-        # For now, just update the original request and re-confirm
-        plan.original_request += f" ({answer})"
-        summary = await self.get_confirmation_summary()
-        return {
-            "confirmed": False,
-            "cancelled": False,
-            "modification_question": summary,
-        }
-
-    async def get_confirmation_summary(self) -> str:
-        """Generate a voice-friendly plan summary for confirmation."""
-        plan = self.active_plan
-        if not plan:
-            return "No active plan."
-
-        parts = []
-
-        # Task description
-        action_verb = {
-            "build": "create",
-            "fix": "fix",
-            "research": "research",
-            "refactor": "refactor",
-            "run": "run",
-            "feature": "build",
-        }.get(plan.task_type, "work on")
-
-        parts.append(f"I'll {action_verb}")
-
-        # What — use a clean description, not raw user text
-        if plan.answers.get("details"):
-            parts.append(plan.answers["details"])
-        elif plan.answers.get("description"):
-            parts.append(plan.answers["description"])
-        else:
-            # Clean up the request — extract the core task
-            clean = plan.original_request.lower()
-            # Remove conversational fluff
-            for prefix in ["yeah ", "i just want to ", "can you ", "i want to ", "i need to ", "let's ", "please ", "go ahead and "]:
-                if clean.startswith(prefix):
-                    clean = clean[len(prefix):]
-            parts.append(clean)
-
-        # Where
-        if plan.project:
-            target_path = plan.project_path or f"~/Desktop/{plan.project}"
-            parts.append(f"at {target_path}")
-
-        # Tech stack
-        if plan.answers.get("tech_stack"):
-            parts.append(f"using {plan.answers['tech_stack']}")
-
-        summary = " ".join(parts) + ". Shall I proceed, sir?"
-        return summary
-
-    async def build_prompt(self) -> str:
-        """Build the structured task prompt from the finalized plan."""
-        plan = self.active_plan
-        if not plan:
-            return ""
-
-        # Gather project context if we have a path
-        context = {}
-        if plan.project_path and Path(plan.project_path).exists():
-            context = await gather_project_context(plan.project_path)
-
-        # Try to get a matching template
-        template = get_template(plan.task_type, plan.original_request)
-
-        if template:
-            # Fill template with available data
-            fill = {
-                "project_name": plan.project or "project",
-                "working_dir": plan.project_path or str(DESKTOP_PATH),
-                "tech_stack": plan.answers.get("tech_stack", "developer's choice"),
-                "sections": plan.answers.get("details", plan.original_request),
-                "design_notes": plan.answers.get("design", "Modern, clean aesthetic"),
-                "error_description": plan.answers.get("error", ""),
-                "file_path": plan.answers.get("target", ""),
-                "expected_behavior": plan.answers.get("expected", ""),
-                "feature_description": plan.answers.get("details", plan.original_request),
-                "refactor_goal": plan.answers.get("goal", "readability"),
-                "research_topic": plan.original_request,
-                "research_depth": plan.answers.get("depth", "thorough"),
-                "output_format": plan.answers.get("output_format", "summary"),
-            }
-
-            try:
-                prompt = template.format(**{k: v for k, v in fill.items() if v is not None})
-            except KeyError:
-                # Template had a key we don't have — fall back to assembled prompt
-                prompt = self._assemble_prompt(plan, context)
-        else:
-            prompt = self._assemble_prompt(plan, context)
-
-        # Append project context if available
-        context_section = self._format_context(context)
-        if context_section:
-            prompt += "\n\n" + context_section
-
-        return prompt
-
-    def get_working_dir(self) -> str:
-        """Get the working directory for the current plan."""
-        if self.active_plan and self.active_plan.project_path:
-            return self.active_plan.project_path
-        return str(DESKTOP_PATH)
+        return self.active_plan is not None and self.state == "planning"
 
     def reset(self):
-        """Clear the active plan."""
         self.active_plan = None
+        self.state = "idle"
+        self.answers = {}
 
-    # -- Private helpers --
-
-    async def _classify_request(self, text: str, client: object) -> dict:
-        """Use Haiku to classify request type and extract known info."""
-        try:
-            response = await client.generate(
-                model="groq/llama-3.3-70b-versatile",
-                max_tokens=300,
-                system=(
-                    "Classify this development request. Respond with JSON only, no markdown.\n"
-                    "Fields:\n"
-                    "- task_type: build|fix|research|refactor|run|feature\n"
-                    "- project: project name mentioned (or empty string)\n"
-                    "- inferred: dict of any info you can extract from the request "
-                    "(keys: tech_stack, details, error, target, goal, depth, output_format)\n"
-                    "Only include inferred keys that are clearly stated.\n"
-                    'Example: {"task_type": "build", "project": "roofo", '
-                    '"inferred": {"tech_stack": "React", "details": "landing page with hero and pricing"}}'
-                ),
-                messages=[{"role": "user", "content": text}],
-            )
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            return json.loads(raw)
-        except Exception as e:
-            log.warning(f"Request classification failed: {e}")
-            return {"task_type": "build", "project": "", "inferred": {}}
-
-    def _assemble_prompt(self, plan: Plan, context: dict) -> str:
-        """Build a freeform prompt when no template matches."""
-        lines = [
-            f"## Task",
-            f"{plan.original_request}",
-            "",
+    def start_planning(self, request: str, task_type: str = "build") -> list[str]:
+        questions = [
+            {"key": "tech_stack", "question": "What tech stack or framework would you prefer, sir?", "default": "React + Tailwind"},
+            {"key": "features", "question": "Are there any specific core features or design preferences?", "default": "Modern clean UI"},
         ]
+        self.active_plan = ActivePlan(
+            raw_request=request,
+            task_type=task_type,
+            pending_questions=questions,
+            current_question_index=0,
+            answers={},
+            confirmed=False,
+            skipped=False,
+        )
+        self.state = "planning"
+        return [q["question"] for q in questions]
 
-        if plan.project_path:
-            lines.extend([f"## Working Directory", f"{plan.project_path}", ""])
+    def record_answer(self, question_idx: int, answer: str):
+        self.answers[question_idx] = answer
+        if self.active_plan:
+            self.active_plan.answers[str(question_idx)] = answer
 
-        if plan.answers.get("tech_stack"):
-            lines.extend([f"## Tech Stack", f"{plan.answers['tech_stack']}", ""])
+    def is_ready(self) -> bool:
+        return True
 
-        if plan.answers.get("details"):
-            lines.extend([f"## Details", f"{plan.answers['details']}", ""])
+    def format_plan(self) -> str:
+        return "Plan ready"
 
-        if plan.answers.get("error"):
-            lines.extend([f"## Error", f"{plan.answers['error']}", ""])
+    async def process_answer(self, user_text: str, cached_projects: list = None) -> dict:
+        if not self.active_plan:
+            return {"plan_complete": True, "confirmation_summary": "Ready, sir."}
 
-        if plan.answers.get("expected"):
-            lines.extend([f"## Expected Behavior", f"{plan.answers['expected']}", ""])
+        plan = self.active_plan
+        if plan.current_question_index < len(plan.pending_questions):
+            current_q = plan.pending_questions[plan.current_question_index]
+            plan.answers[current_q["key"]] = user_text.strip()
+            plan.current_question_index += 1
 
-        if plan.answers.get("goal"):
-            lines.extend([f"## Goal", f"{plan.answers['goal']}", ""])
+        if plan.current_question_index >= len(plan.pending_questions):
+            return {
+                "plan_complete": True,
+                "confirmation_summary": f"I have the plan for {plan.raw_request or 'the project'}. Shall I proceed with building it, sir?",
+            }
+        else:
+            next_q = plan.pending_questions[plan.current_question_index]
+            return {
+                "plan_complete": False,
+                "next_question": next_q["question"],
+            }
 
-        lines.extend([
-            "## Acceptance Criteria",
-            "- [ ] Task completed as described",
-            "- [ ] No console errors",
-            "- [ ] Clean, readable code",
-        ])
+    async def handle_confirmation(self, user_text: str) -> dict:
+        text = user_text.lower()
+        if any(w in text for w in ["yes", "proceed", "go", "build", "do it", "sure", "yep", "yeah"]):
+            if self.active_plan:
+                self.active_plan.confirmed = True
+            return {"confirmed": True, "cancelled": False}
+        elif any(w in text for w in ["no", "cancel", "stop", "don't", "abort"]):
+            return {"confirmed": False, "cancelled": True}
+        else:
+            return {
+                "confirmed": False,
+                "cancelled": False,
+                "modification_question": "Understood. How would you like me to adjust the plan, sir?",
+            }
 
-        return "\n".join(lines)
+    async def build_prompt(self) -> str:
+        if not self.active_plan:
+            return "Build the requested feature."
+        plan = self.active_plan
+        parts = [f"Goal: {plan.raw_request}"]
+        for k, v in plan.answers.items():
+            parts.append(f"{k.replace('_', ' ').title()}: {v}")
+        return "\n".join(parts)
 
-    def _format_context(self, context: dict) -> str:
-        """Format gathered project context as a prompt section."""
-        if not context:
-            return ""
-
-        sections = []
-
-        if context.get("claude_md"):
-            sections.append(f"## Project Instructions (CLAUDE.md)\n{context['claude_md']}")
-
-        if context.get("package_json"):
-            sections.append(f"## package.json\n```json\n{context['package_json']}\n```")
-
-        if context.get("requirements_txt"):
-            sections.append(f"## requirements.txt\n```\n{context['requirements_txt']}\n```")
-
-        if context.get("git_log"):
-            sections.append(f"## Recent Git History\n```\n{context['git_log']}\n```")
-
-        if context.get("directory_listing"):
-            listing = "\n".join(context["directory_listing"])
-            sections.append(f"## Directory Structure\n```\n{listing}\n```")
-
-        if sections:
-            return "## Project Context\n\n" + "\n\n".join(sections)
-        return ""

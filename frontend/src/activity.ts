@@ -57,38 +57,35 @@ export function initActivityManager() {
           </div>
         </div>
 
-        <!-- GPU & Neural Engine Card -->
+        <!-- GPU & VRAM Memory -->
         <div class="hud-card">
           <div class="hud-card-header">
-            <span class="hud-card-label">GPU & Neural Engine</span>
-            <span class="hud-status-badge status-active">Active</span>
+            <span class="hud-card-label">GPU & VRAM Memory</span>
+            <span class="hud-status-badge status-active" id="thermal-badge">Nominal (Cool)</span>
           </div>
-          <div class="hud-gpu-info">
-            <div class="hud-spec-row">
-              <span>Graphics Architecture</span>
-              <strong id="gpu-name">Apple M4 GPU</strong>
-            </div>
-            <div class="hud-spec-row">
-              <span>Apple Neural Engine</span>
-              <strong>16-Core Matrix Engine</strong>
-            </div>
+          <div class="hud-bar-container">
+            <div class="hud-bar hud-bar-purple" id="vram-bar" style="width: 0%"></div>
+          </div>
+          <div class="hud-card-meta">
+            <span id="vram-usage">0.0 GB VRAM Offload</span>
+            <span id="gpu-models-label">Models in GPU</span>
           </div>
         </div>
 
-        <!-- Core Brain Latency -->
+        <!-- Core Brain & Engine -->
         <div class="hud-card">
           <div class="hud-card-header">
-            <span class="hud-card-label">Brain & Uptime</span>
+            <span class="hud-card-label">Active Brain & Uptime</span>
             <span class="hud-card-val" id="server-uptime">0s</span>
           </div>
           <div class="hud-gpu-info">
             <div class="hud-spec-row">
-              <span>Fast Brain</span>
-              <strong class="highlight-cyan">Gemma 2B (Local)</strong>
+              <span>Current Brain</span>
+              <strong class="highlight-cyan" id="hud-fast-brain">OmniRoute (Cloud)</strong>
             </div>
             <div class="hud-spec-row">
-              <span>Think Brain</span>
-              <strong class="highlight-blue">Qwen Think (Local)</strong>
+              <span>Local Engine</span>
+              <strong class="highlight-blue" id="hud-think-brain">Llama 3.1 8B (Metal)</strong>
             </div>
           </div>
         </div>
@@ -145,10 +142,41 @@ export async function fetchActivityData() {
     if (ramUsage && metrics.ram) ramUsage.textContent = `${metrics.ram.used_gb} GB / ${metrics.ram.total_gb} GB`;
 
     // Chip & GPU
+    // Chip & GPU / VRAM
     const chipBadge = document.getElementById("hud-chip-name");
-    const gpuName = document.getElementById("gpu-name");
     if (chipBadge && metrics.chip) chipBadge.textContent = metrics.chip;
-    if (gpuName && metrics.gpu?.name) gpuName.textContent = metrics.gpu.name;
+
+    const vramUsed = metrics.gpu?.vram_used_gb ?? 0;
+    const totalRam = metrics.ram?.total_gb ?? 16;
+    const vramPct = Math.min(100, Math.round((vramUsed / totalRam) * 100));
+    const vramEl = document.getElementById("vram-usage");
+    const vramBar = document.getElementById("vram-bar");
+    const gpuModelsLabel = document.getElementById("gpu-models-label");
+    const thermalBadge = document.getElementById("thermal-badge");
+
+    if (vramEl) vramEl.textContent = `${vramUsed} GB VRAM Offload (${vramPct}%)`;
+    if (vramBar) vramBar.style.width = `${vramPct}%`;
+    if (gpuModelsLabel && metrics.gpu?.loaded_models) {
+      gpuModelsLabel.textContent = metrics.gpu.loaded_models.join(", ");
+    }
+    if (thermalBadge && metrics.thermal) {
+      thermalBadge.textContent = metrics.thermal;
+      if (metrics.thermal.includes("Throttling")) {
+        thermalBadge.className = "hud-status-badge status-warning";
+      } else {
+        thermalBadge.className = "hud-status-badge status-active";
+      }
+    }
+
+    // Brains
+    const fastBrainEl = document.getElementById("hud-fast-brain");
+    const thinkBrainEl = document.getElementById("hud-think-brain");
+    if (fastBrainEl && metrics.brain?.active_model) {
+      fastBrainEl.textContent = metrics.brain.active_model.replace("openai/", "").replace("ollama/", "");
+    }
+    if (thinkBrainEl && metrics.brain?.analytical_brain) {
+      thinkBrainEl.textContent = metrics.brain.analytical_brain.replace("ollama/", "");
+    }
 
     // Uptime
     const uptimeEl = document.getElementById("server-uptime");

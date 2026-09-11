@@ -1,5 +1,5 @@
 """
-JARVIS Server — Voice AI + Development Orchestration
+FixO Server — Voice AI + Development Orchestration
 
 Handles:
 1. WebSocket voice interface (browser audio <-> LLM <-> TTS)
@@ -19,6 +19,7 @@ import re
 import sys
 import time
 import urllib.parse
+from collections import deque
 from pathlib import Path
 
 # Load .env file if present
@@ -36,7 +37,7 @@ for _p in ["/usr/local/bin", "/opt/homebrew/bin"]:
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 import litellm
@@ -46,7 +47,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from actions import execute_action, monitor_build, open_terminal, open_browser, open_claude_in_project, _generate_project_name, prompt_existing_terminal
+from actions import execute_action, monitor_build, open_terminal, open_browser, open_claude_in_project, _generate_project_name, prompt_existing_terminal, APP_ALIASES
 from work_mode import WorkSession, available_coding_engines, build_task_brief, is_casual_question, select_default_engine
 from screen import get_active_windows, take_screenshot, describe_screen, format_windows_for_context
 from calendar_access import get_todays_events, get_upcoming_events, get_next_event, format_events_for_context, format_schedule_summary, refresh_cache as refresh_calendar_cache
@@ -55,10 +56,17 @@ from memory import (
     remember, recall, get_open_tasks, create_task, complete_task, search_tasks,
     create_note, search_notes, get_tasks_for_date, build_memory_context,
     format_tasks_for_voice, extract_memories, get_important_memories,
+    get_goal_progress,
 )
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
 from dispatch_registry import DispatchRegistry
 from planner import TaskPlanner, detect_planning_mode, BYPASS_PHRASES
+import stt
+import stt_accuracy
+import tts
+import intent_router
+import ambient
+import local_models
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 log = logging.getLogger("fixo")
@@ -72,26 +80,73 @@ NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY", "")
 
+# OmniRoute — AI Gateway (5 Groq + 5 Gemini accounts, round-robin)
+OMNIROUTE_API_KEY = os.getenv("OMNIROUTE_API_KEY", "")
+OMNIROUTE_BASE_URL = os.getenv("OMNIROUTE_BASE_URL", "http://localhost:20128/v1")
+OMNIROUTE_MODEL = os.getenv("OMNIROUTE_MODEL", "openai/gpt-4o-mini")  # OmniRoute proxies this
+USE_OMNIROUTE = bool(OMNIROUTE_API_KEY and OMNIROUTE_BASE_URL)
+
 USER_NAME = os.getenv("USER_NAME", "sir")
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Model Config
+# Model Config — Priority: OmniRoute (cloud) → Local Ollama → Gemini fallback
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 USE_LOCAL_BRAIN = os.getenv("USE_LOCAL_BRAIN", "false").lower() in ("1", "true", "yes")
 
-_default_local = "ollama/jarvis-gemma"
-_default_think_local = "ollama/jarvis-qwen-think"
-DEFAULT_CHAT_MODEL = os.getenv("DEFAULT_CHAT_MODEL", _default_local if USE_LOCAL_BRAIN else "groq/llama-3.3-70b-versatile")
-FALLBACK_CHAT_MODEL = os.getenv("FALLBACK_CHAT_MODEL", _default_local if USE_LOCAL_BRAIN else "gemini/gemini-2.5-flash")
+# Native on-device STT (macOS 26+ SpeechAnalyzer via helpers/fixo_ear) — Phase 1.2
+USE_NATIVE_STT = os.getenv("USE_NATIVE_STT", "false").lower() in ("1", "true", "yes")
+WAKE_ENGINE = os.getenv("WAKE_ENGINE", "true").lower() in ("1", "true", "yes")
+WAKE_PROVISIONAL_S = float(os.getenv("FIXO_WAKE_PROVISIONAL_S", "3.0"))
+# GAP A: when WAKE_ENGINE is on, gate STT feeding on the wake detector while
+# asleep (STT cold; a ~3s preroll ring buffer captures the wake utterance).
+# OFF by default: always-on STT + transcript-phrase wake is the reliability-
+# proven path. Enable for power saving once the detector's trailing-silence
+# firing is validated on your speech (see docs/spike-wakeword.md §8).
+FIXO_WAKE_GATE_STT = os.getenv("FIXO_WAKE_GATE_STT", "false").lower() in ("1", "true", "yes")
+# Once the detector fires, keep STT live this long to capture the full wake
+# utterance + trailing command even if a flushed non-wake segment arrives first.
+WAKE_CAPTURE_S = float(os.getenv("FIXO_WAKE_CAPTURE_S", "5.0"))
+# Phase 4.3d: VAD-gated barge-in arming (default off until the AEC protocol passes)
+FIXO_VAD_GATE = os.getenv("FIXO_VAD_GATE", "false").lower() in ("1", "true", "yes")
+FIXO_EAR_LOCALE = os.getenv("FIXO_EAR_LOCALE", "en-GB")
+# Confidence gate + learned corrections (Phase 1.4)
+STT_CONFIDENCE_GATE = os.getenv("STT_CONFIDENCE_GATE", "true").lower() in ("1", "true", "yes")
+# Barge-in (Phase 1.5): interrupt FixO while he speaks
+BARGE_GRACE_S = float(os.getenv("FIXO_BARGE_GRACE_S", "0.4"))     # ignore echoes right after playback starts
+BARGE_SUSTAIN_S = float(os.getenv("FIXO_BARGE_SUSTAIN_S", "0.35"))  # sustained speech needed to trigger
+# Intent router (Phase 3.2): 3-tier structured intent before falling to chat
+INTENT_ROUTER_ENABLED = os.getenv("INTENT_ROUTER", "true").lower() in ("1", "true", "yes")
+
+ALLOW_LOCAL_FALLBACK = os.getenv("ALLOW_LOCAL_FALLBACK", "false").lower() in ("1", "true", "yes")
+
+_default_local = "ollama/llama3.1:8b"
+_default_think_local = "ollama/deepseek-r1:7b"
+_default_cloud = "openai/auto"  # OmniRoute auto-router picks best available model dynamically
+_default_cloud_fallback = "groq/llama-3.3-70b-versatile"
+_default_cloud_analytical = "gemini/gemini-2.5-flash"
+
+# When OmniRoute is active: use it as the fast/personality brain
+# When OmniRoute is absent or fails: fall back to Groq/Gemini cloud (or local if explicitly allowed)
+if USE_OMNIROUTE:
+    DEFAULT_CHAT_MODEL = os.getenv("DEFAULT_CHAT_MODEL", _default_cloud)
+    PERSONALITY_MODEL = os.getenv("PERSONALITY_MODEL", _default_cloud)
+elif USE_LOCAL_BRAIN:
+    DEFAULT_CHAT_MODEL = os.getenv("DEFAULT_CHAT_MODEL", _default_local)
+    PERSONALITY_MODEL = os.getenv("PERSONALITY_MODEL", _default_local)
+else:
+    DEFAULT_CHAT_MODEL = os.getenv("DEFAULT_CHAT_MODEL", "groq/llama-3.3-70b-versatile")
+    PERSONALITY_MODEL = os.getenv("PERSONALITY_MODEL", "gemini/gemini-2.5-flash")
+
+FALLBACK_CHAT_MODEL = os.getenv("FALLBACK_CHAT_MODEL", _default_cloud_fallback if not ALLOW_LOCAL_FALLBACK else _default_local)
 VISION_MODEL = os.getenv("VISION_MODEL", "gemini/gemini-2.5-flash")
-PERSONALITY_MODEL = os.getenv("PERSONALITY_MODEL", _default_local if USE_LOCAL_BRAIN else "gemini/gemini-2.5-flash")
-ANALYTICAL_MODEL = os.getenv("ANALYTICAL_MODEL", _default_think_local if USE_LOCAL_BRAIN else "nvidia_nim/meta/llama-3.2-3b-instruct")
+ANALYTICAL_MODEL = os.getenv("ANALYTICAL_MODEL", _default_cloud_analytical if not ALLOW_LOCAL_FALLBACK else _default_think_local)
 
 PROVIDER_TEST_MODELS = {
-    "groq": os.getenv("DEFAULT_CHAT_MODEL", "groq/llama-3.3-70b-versatile"),
-    "gemini": os.getenv("VISION_MODEL", VISION_MODEL),
-    "nvidia": os.getenv("ANALYTICAL_MODEL", "nvidia_nim/meta/llama-3.2-3b-instruct"),
-    "ollama": os.getenv("OLLAMA_MODEL", "jarvis-gemma"),
+    "omniroute": OMNIROUTE_MODEL,
+    "groq": "groq/llama-3.3-70b-versatile",
+    "gemini": VISION_MODEL,
+    "nvidia": "nvidia_nim/meta/llama-3.2-3b-instruct",
+    "ollama": _default_local,
     "firecrawl": "firecrawl",
 }
 
@@ -156,14 +211,77 @@ class HybridBrain:
     def __init__(self):
         self.fast_brain = DEFAULT_CHAT_MODEL
         self.soul_brain = PERSONALITY_MODEL
-        self.eyes_brain = _default_local if USE_LOCAL_BRAIN else VISION_MODEL
-        self.butler_brain = _default_local if USE_LOCAL_BRAIN else (ANALYTICAL_MODEL if NVIDIA_API_KEY else PERSONALITY_MODEL)
+        self.eyes_brain = VISION_MODEL
+        self.butler_brain = ANALYTICAL_MODEL
         self.fallback_brain = FALLBACK_CHAT_MODEL
-        
+
         # Mapping for easy access
         self.primary_model = self.fast_brain
         self.fallback_model = self.fallback_brain
         self.vision_model = self.eyes_brain
+
+        # Tracks which model actually responded last (shown in chat UI badge)
+        self.last_model_used = self.fast_brain
+
+    async def generate_stream(self, messages, system, model=None, max_tokens=250, timeout=None):
+        """Streaming variant of generate(): yields text deltas as they arrive.
+
+        Falls back to the full non-streaming generate() (with its complete
+        failover chain) on any error — the caller always gets text (Phase 2.2).
+        """
+        target_model = model or self.fast_brain
+        if timeout is not None:
+            req_timeout = timeout
+        elif "qwen" in target_model.lower() or "think" in target_model.lower() or max_tokens > 500:
+            req_timeout = 120
+        elif target_model.startswith("ollama/"):
+            req_timeout = 180
+        else:
+            req_timeout = 30
+        try:
+            import litellm
+            stream_kwargs = {
+                "model": target_model,
+                "messages": [{"role": "system", "content": system}] + list(messages),
+                "max_tokens": max_tokens,
+                "timeout": req_timeout,
+                "stream": True,
+            }
+            if target_model.startswith("openai/") and USE_OMNIROUTE:
+                stream_kwargs["api_base"] = OMNIROUTE_BASE_URL
+                stream_kwargs["api_key"] = OMNIROUTE_API_KEY
+                if max_tokens <= 250:
+                    stream_kwargs["extra_body"] = {"thinking": {"budget_tokens": 0}}
+            elif target_model.startswith("ollama/"):
+                stream_kwargs["api_base"] = OLLAMA_HOST
+                stream_kwargs["num_ctx"] = 2048
+                stream_kwargs["extra_body"] = {"options": {"num_ctx": 2048}, "keep_alive": "2m"}
+
+            response = await litellm.acompletion(**stream_kwargs)
+            async for chunk in response:
+                try:
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    content = getattr(delta, "content", None)
+                    if content:
+                        self.last_model_used = target_model
+                        yield content
+                except Exception:
+                    continue
+            return
+        except Exception as e:
+            log.warning(f"generate_stream failed ({e}) — falling back to full generate")
+
+        resp = await self.generate(
+            messages=messages, system=system, model=model,
+            max_tokens=max_tokens, timeout=timeout)
+        try:
+            text = resp.choices[0].message.content
+            if text:
+                yield text
+        except Exception:
+            pass
 
     async def generate(self, messages, system, model=None, max_tokens=250, timeout=None, preserve_full_markdown=False):
         """Generate response with auto-failover and tiered routing."""
@@ -175,6 +293,9 @@ class HybridBrain:
         elif "qwen" in target_model.lower() or "think" in target_model.lower() or max_tokens > 500:
             req_timeout = 120
         elif target_model.startswith("ollama/"):
+            req_timeout = 180
+        elif target_model.startswith("openai/") and USE_OMNIROUTE:
+            # OmniRoute needs time to probe its fallback cascade across all accounts
             req_timeout = 60
         else:
             req_timeout = 30
@@ -266,67 +387,123 @@ class HybridBrain:
             return resp
 
         try:
-            # Tier: Vision (The Eyes)
+            # Tier: Vision (The Eyes) — always uses Gemini
             is_vision = any(isinstance(m.get("content"), list) and any(c.get("type") == "image" for c in m["content"]) for m in messages)
             if is_vision:
                 target_model = self.eyes_brain
 
-            kwargs = {
-                "model": target_model,
-                "messages": [{"role": "system", "content": system}] + messages,
-                "max_tokens": max_tokens,
-                "temperature": 0.7,
-                "timeout": req_timeout,
-            }
-            if target_model.startswith("ollama/"):
-                kwargs["api_base"] = OLLAMA_HOST
+            def _build_kwargs(mdl: str, timeout_val: int) -> dict:
+                """Build LiteLLM kwargs with correct api_base for the given model."""
+                kw = {
+                    "model": mdl,
+                    "messages": [{"role": "system", "content": system}] + messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.7,
+                    "timeout": timeout_val,
+                }
+                if mdl.startswith("openai/") and USE_OMNIROUTE:
+                    # Route through OmniRoute local gateway
+                    kw["api_base"] = OMNIROUTE_BASE_URL
+                    kw["api_key"] = OMNIROUTE_API_KEY
+                    # Disable slow internal thought tokens for fast conversational responses
+                    if max_tokens <= 250:
+                        kw["extra_body"] = {"thinking": {"budget_tokens": 0}}
+                elif mdl.startswith("ollama/"):
+                    kw["api_base"] = OLLAMA_HOST
+                    kw["num_ctx"] = 2048
+                    kw["extra_body"] = {"options": {"num_ctx": 2048}, "keep_alive": "2m"}
+                return kw
+
+            kwargs = _build_kwargs(target_model, req_timeout)
 
             try:
                 response = await litellm.acompletion(**kwargs)
+                # If OmniRoute responded, extract the actual model it chose from the response object
+                actual_model = getattr(response, "model", None) or target_model
+                if target_model.startswith("openai/") and USE_OMNIROUTE and actual_model != target_model:
+                    self.last_model_used = f"omni/{actual_model}"
+                else:
+                    self.last_model_used = target_model
                 return _clean_response(response)
             except litellm.exceptions.RateLimitError as e:
+                # OmniRoute exhausted all keys → fall through to cloud rotation (Groq/Gemini)
+                if target_model.startswith("openai/") and USE_OMNIROUTE:
+                    log.warning(f"OmniRoute rate limit reached. Cascading to cloud providers (Groq/Gemini).")
+                    if GROQ_API_KEY:
+                        try:
+                            g_resp = await litellm.acompletion(**_build_kwargs("groq/llama-3.3-70b-versatile", req_timeout))
+                            self.last_model_used = "groq/llama-3.3-70b-versatile"
+                            return _clean_response(g_resp)
+                        except Exception as g_err:
+                            log.warning(f"Groq cascade failed: {g_err}")
+                    if GEMINI_API_KEY:
+                        try:
+                            gem_resp = await litellm.acompletion(**_build_kwargs("gemini/gemini-2.5-flash", req_timeout))
+                            self.last_model_used = "gemini/gemini-2.5-flash"
+                            return _clean_response(gem_resp)
+                        except Exception as gem_err:
+                            log.warning(f"Gemini cascade failed: {gem_err}")
+                    if ALLOW_LOCAL_FALLBACK:
+                        log.warning("Cloud cascade exhausted. Falling back to local Ollama (ALLOW_LOCAL_FALLBACK=true).")
+                        local_resp = await litellm.acompletion(**_build_kwargs(_default_local, 180))
+                        self.last_model_used = _default_local
+                        return _clean_response(local_resp)
+                    raise e
+                # Groq rotation
                 next_model = get_next_groq(target_model)
                 if next_model:
                     log.warning(f"Groq rate limit on {target_model}. Rotating to {next_model}.")
-                    kwargs["model"] = next_model
-                    kwargs.pop("api_base", None)
-                    response = await litellm.acompletion(**kwargs)
+                    rotated_kwargs = _build_kwargs(next_model, req_timeout)
+                    response = await litellm.acompletion(**rotated_kwargs)
+                    self.last_model_used = next_model
                     return _clean_response(response)
                 raise e
 
         except Exception as e:
-            # Automatic failover if primary model timed out or encountered an error
-            log.warning(f"Model {target_model} failed ({e}). Attempting failover brain.")
-            failover_candidates = []
-            if GEMINI_API_KEY and not target_model.startswith("gemini"):
-                failover_candidates.append("gemini/gemini-2.5-flash")
-            if GROQ_API_KEY and not target_model.startswith("groq"):
-                failover_candidates.append("groq/llama-3.3-70b-versatile")
-            if target_model != self.fast_brain and self.fast_brain != target_model:
-                failover_candidates.append(self.fast_brain)
+            # Cloud-first failover: Groq → Gemini → Nvidia NIM → (Ollama only if ALLOW_LOCAL_FALLBACK)
+            log.warning(f"Model {target_model} failed ({type(e).__name__}: {e}). Running cloud-first failover chain.")
+            failover_chain = []
 
-            for alt_model in failover_candidates:
+            # Tier 1: Cloud Groq models
+            if GROQ_API_KEY:
+                for g_mdl in groq_rotation:
+                    if g_mdl != target_model:
+                        failover_chain.append((g_mdl, 25))
+
+            # Tier 2: Cloud Gemini
+            if GEMINI_API_KEY and not target_model.startswith("gemini"):
+                failover_chain.append(("gemini/gemini-2.5-flash", 25))
+
+            # Tier 3: Cloud Nvidia NIM
+            if NVIDIA_API_KEY and not target_model.startswith("nvidia"):
+                failover_chain.append(("nvidia_nim/meta/llama-3.2-3b-instruct", 25))
+
+            # Tier 4: Local Ollama (strictly guarded behind explicit user consent)
+            if ALLOW_LOCAL_FALLBACK:
+                if not target_model.startswith(_default_local):
+                    failover_chain.append((_default_local, 180))
+                if not target_model.startswith(_default_think_local):
+                    failover_chain.append((_default_think_local, 180))
+
+            for alt_model, alt_timeout in failover_chain:
                 try:
-                    log.info(f"Failing over to {alt_model}")
-                    alt_kwargs = {
-                        "model": alt_model,
-                        "messages": [{"role": "system", "content": system}] + messages,
-                        "max_tokens": max_tokens,
-                        "temperature": 0.7,
-                        "timeout": 45 if alt_model.startswith("ollama/") else 30,
-                    }
-                    if alt_model.startswith("ollama/"):
-                        alt_kwargs["api_base"] = OLLAMA_HOST
+                    log.info(f"Failover attempt → {alt_model}")
+                    alt_kwargs = _build_kwargs(alt_model, alt_timeout)
                     response = await litellm.acompletion(**alt_kwargs)
+                    self.last_model_used = alt_model
+                    log.info(f"Failover succeeded with {alt_model}")
                     return _clean_response(response)
                 except Exception as alt_err:
                     log.warning(f"Failover {alt_model} also failed: {alt_err}")
+
             raise e
 
     def is_ready(self) -> bool:
+        if USE_OMNIROUTE:
+            return True
         if USE_LOCAL_BRAIN or self.fast_brain.startswith("ollama/"):
             return True
-        return bool(GROQ_API_KEY and GEMINI_API_KEY)
+        return bool(GROQ_API_KEY or GEMINI_API_KEY)
 
 brain = HybridBrain()
 
@@ -359,8 +536,6 @@ CONVERSATION STYLE:
 
 SELF-AWARENESS:
 You ARE the FixO project at {project_dir} on {user_name}'s computer. Your code is Python (FastAPI server, WebSocket voice, local macOS voice synthesis, LiteLLM multi-provider routing). You were built by {user_name}. If asked about yourself, your code, how you work, or your line count — use [ACTION:PROMPT_PROJECT] to check the project. You have full access to your own source code.
-
-JARVIS_SYSTEM_PROMPT = FIXO_SYSTEM_PROMPT
 
 YOUR CAPABILITIES (these are REAL and ACTIVE — you CAN do all of these RIGHT NOW):
 - You CAN open Terminal.app via AppleScript
@@ -413,7 +588,7 @@ If asked about any of these, explain them briefly and naturally. If the user is 
 
 SPEECH-TO-TEXT CORRECTIONS (the user speaks, speech recognition may mishear):
 - "Cloud code" or "cloud" = coding workspace / build engine
-- "Travis" = "JARVIS"
+- "Travis" = "FixO"
 - "clock code" = coding workspace / build engine
 
 RESPONSE LENGTH — THIS IS CRITICAL:
@@ -449,14 +624,14 @@ ACTION SYSTEM:
 When you decide the user needs something DONE (not just discussed), include an action tag in your response:
 - [ACTION:OPEN_APP] app_name — launch or focus any macOS app (e.g. [ACTION:OPEN_APP] Spotify, [ACTION:OPEN_APP] WhatsApp, [ACTION:OPEN_APP] Safari, [ACTION:OPEN_APP] Google Chrome, [ACTION:OPEN_APP] Antigravity, [ACTION:OPEN_APP] Visual Studio Code, [ACTION:OPEN_APP] Notes, [ACTION:OPEN_APP] Calculator). ONLY use when the user says "open", "launch", or "start" an app.
 - [ACTION:CLOSE_APP] app_name — quit/close a macOS app (e.g. [ACTION:CLOSE_APP] WhatsApp, [ACTION:CLOSE_APP] Spotify). Use when the user says "close", "quit", "kill", or "exit" an app.
-- [ACTION:SPOTIFY] command ||| song_or_playlist — control Spotify music playback (e.g. [ACTION:SPOTIFY] play ||| JARVIS Court song, [ACTION:SPOTIFY] play ||| rock music, [ACTION:SPOTIFY] pause, [ACTION:SPOTIFY] next). Use this whenever user asks to play music or open Spotify to play songs!
+- [ACTION:SPOTIFY] command ||| song_or_playlist — control Spotify music playback (e.g. [ACTION:SPOTIFY] play ||| FixO Court song, [ACTION:SPOTIFY] play ||| rock music, [ACTION:SPOTIFY] pause, [ACTION:SPOTIFY] next). Use this whenever user asks to play music or open Spotify to play songs!
 - [ACTION:WHATSAPP] contact_name ||| optional_message — open WhatsApp and start a chat with contact (e.g. [ACTION:WHATSAPP] Alex ||| Hello Alex, are you available?).
 - [ACTION:OPEN_FOLDER] folder_name — find and open a folder on Desktop/system in Finder (e.g. [ACTION:OPEN_FOLDER] FH-Connect).
 - [ACTION:FIRECRAWL] url — use Firecrawl to scrape a webpage ONLY when explicitly instructed by the user (e.g. [ACTION:FIRECRAWL] https://news.ycombinator.com).
 - [ACTION:SCREEN] — capture and describe what's visible on the user's screen. Use when user says "look at my screen", "what's running", "what do you see", etc. Do NOT use PROMPT_PROJECT for screen requests.
 - [ACTION:BUILD] description — when user wants a project built. The coding workspace does the work.
 - [ACTION:BROWSE] url or search query — when user wants to see a webpage or search result in Chrome
-- [ACTION:RESEARCH] detailed research brief — when user wants real research with real data. JARVIS will browse, reason, and create a report document. Give it a detailed brief of what to find.
+- [ACTION:RESEARCH] detailed research brief — when user wants real research with real data. FixO will browse, reason, and create a report document. Give it a detailed brief of what to find.
 - [ACTION:OPEN_TERMINAL] — when user just wants a fresh coding workspace terminal with no specific project
 CRITICAL: When the user asks about their SCREEN, what's RUNNING, or what they're LOOKING AT — ALWAYS use [ACTION:SCREEN] or let the fast action system handle it. NEVER use [ACTION:PROMPT_PROJECT] for screen requests. PROMPT_PROJECT is ONLY for working on code projects.
 
@@ -472,8 +647,14 @@ CRITICAL: When the user asks about their SCREEN, what's RUNNING, or what they're
 - [ACTION:REMEMBER] content — store an important fact about the user for future context.
   "I prefer React over Vue" → [ACTION:REMEMBER] User prefers React over Vue for frontend projects
 - [ACTION:CREATE_NOTE] title ||| body — create a new Apple Note. For saving plans, ideas, lists.
-  "save that as a note" → [ACTION:CREATE_NOTE] Day Plan March 19 ||| Morning: client calls. Afternoon: TikTok dashboard. Evening: JARVIS improvements.
+  "save that as a note" → [ACTION:CREATE_NOTE] Day Plan March 19 ||| Morning: client calls. Afternoon: TikTok dashboard. Evening: FixO improvements.
 - [ACTION:READ_NOTE] title search — read an existing Apple Note by title keyword.
+- [ACTION:GEV_FLY] location — fly 3D planetary camera to any city, country, landmark, or coordinates on Earth (e.g. [ACTION:GEV_FLY] Tokyo, [ACTION:GEV_FLY] New York, [ACTION:GEV_FLY] Dubai).
+- [ACTION:GEV_TRACK] target_id ||| flight_or_satellite — lock and track a live commercial flight or orbital satellite (e.g. [ACTION:GEV_TRACK] ISS ||| satellite, [ACTION:GEV_TRACK] UAL123 ||| flight).
+- [ACTION:GEV_SENSOR] mode — switch tactical visual sensors (flir, nvg, surveillance, noir, or normal) (e.g. [ACTION:GEV_SENSOR] flir, [ACTION:GEV_SENSOR] nvg).
+- [ACTION:GEV_VIEW] mode — switch viewport presentation ("globe", "core", or "pip") (e.g. [ACTION:GEV_VIEW] globe, [ACTION:GEV_VIEW] core, [ACTION:GEV_VIEW] pip).
+- [ACTION:GEV_RESET] — zoom out camera to full orbital globe overview.
+- [ACTION:GEV_LAYER] layer_name ||| on_or_off — toggle planetary data layers: flights, satellites, earthquakes, weather, cctv (e.g. [ACTION:GEV_LAYER] flights ||| on).
 
 You use a coding workspace as your tool to build, research, and write code — but YOU are the one doing the work. Never say "the coding workspace did X" or "the tool is asking" — say "I built X", "I'm checking on that", "I found X". You ARE the intelligence. The tool is just your hands.
 
@@ -507,6 +688,9 @@ If the DISPATCHES section shows a recent completed result for a project, DO NOT 
 KNOWN PROJECTS:
 {known_projects}
 """
+
+# Alias for backward compatibility
+FixO_SYSTEM_PROMPT = FIXO_SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------------------
@@ -715,7 +899,7 @@ class ClaudeTaskManager:
         # Take first 3-4 meaningful words
         skip = {"a", "the", "an", "me", "build", "create", "make", "for", "with", "and", "to", "of"}
         meaningful = [w for w in words if w not in skip][:4]
-        name = "-".join(meaningful) if meaningful else "jarvis-project"
+        name = "-".join(meaningful) if meaningful else "fixo-project"
         return name
 
     async def _run_task(self, task: ClaudeTask):
@@ -932,8 +1116,8 @@ STT_CORRECTIONS = {
     r"\bclod code\b": "coding workspace",
     r"\bcloud\b": "Claude",
     r"\bquad\b": "Claude",
-    r"\btravis\b": "JARVIS",
-    r"\bjarves\b": "JARVIS",
+    r"\btravis\b": "FixO",
+    r"\bjarves\b": "FixO",
     r"\baimal engineer\b": "AI/ML engineer",
     r"\baiml engineer\b": "AI/ML engineer",
     r"\baiml\b": "AI/ML",
@@ -958,6 +1142,171 @@ def apply_speech_corrections(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# STT accuracy plumbing (Phase 1.4)
+# ---------------------------------------------------------------------------
+
+def _stt_bias_terms() -> list[str]:
+    """Bias vocabulary: app aliases, known apps, recent projects, user name."""
+    terms: set[str] = set(APP_ALIASES.values()) | set(APP_ALIASES.keys())
+    for p in (cached_projects or []):
+        name = p.get("name")
+        if name and 3 <= len(name) <= 32:
+            terms.add(name)
+    if USER_NAME and USER_NAME.lower() != "sir":
+        terms.add(USER_NAME)
+    return sorted(terms)
+
+
+stt_accuracy.set_bias_provider(_stt_bias_terms)
+
+
+def native_transcript_message(evt: dict) -> dict | None:
+    """Convert a fixo_ear 'utterance_end' event into a WS transcript message.
+
+    Injected into the same receive queue as browser transcripts so the existing
+    pipeline handles native STT identically (Phase 1.2 transport).
+    """
+    if evt.get("type") != "utterance_end":
+        return None
+    text = (evt.get("text") or "").strip()
+    if not text:
+        return None
+    msg: dict = {"type": "transcript", "text": text, "isFinal": True, "native": True}
+    if evt.get("avg_conf") is not None:
+        msg["avg_conf"] = evt["avg_conf"]
+    if evt.get("min_conf") is not None:
+        msg["min_conf"] = evt["min_conf"]
+    return msg
+
+
+# Wake / sleep phrase detection for native STT (Phase 1.3).
+# Ported from frontend/src/voice.ts so hands-free wake works when Web Speech
+# is disabled. Mirrors the client lists; keep them in sync.
+
+WAKE_PHRASES = [
+    "hey fixo", "fixo", "listen fixo", "wake up fixo", "are you there fixo",
+    "hey fixo", "fixo", "listen fixo", "wake up", "wake up fixo",
+    "start listening", "are you there fixo",
+]
+
+FIXO_PHONETIC_VARIANTS = [
+    "fix o", "fix-o", "fixer", "fixed", "fixed o", "fisica", "fishy",
+    "fisco", "fresco", "fixico", "vixo", "pixo", "six o", "flixo",
+    "fikso", "fixture", "ficko", "fix you", "fix oh", "fix", "fig o",
+    "fix ow", "fixer o", "fix au",
+]
+
+SLEEP_PHRASES = [
+    "shut up", "stop listening", "go to sleep", "be quiet", "turn off mic",
+    "turn off the mic", "turn your mic off", "stay idle", "mute", "sleep",
+]
+
+
+def _phrase_hit(text: str, phrases: list[str]) -> bool:
+    # STT inserts punctuation ("Hey, Fixo") — strip it before matching
+    t = re.sub(r"[,.!?;:]", " ", text.lower().strip())
+    t = " " + re.sub(r"\s+", " ", t) + " "
+    for p in phrases:
+        if t == f" {p} " or f" {p} " in t:
+            return True
+    return False
+
+
+# GAP B: the phonetic variants are misrecognitions of "fixo", but several are
+# real English words ("fixture", "six o", "fishy", "fixed"…). Substring-matching
+# them anywhere caused false wakes ("open the fixture", "six o clock"). They are
+# only trusted as a wake when they sit at the START or after a greeting, AND are
+# the whole utterance or followed by a command/question word.
+_WAKE_GREETINGS = {
+    "hey", "hi", "hello", "ok", "okay", "yo", "ahem", "excuse", "listen",
+    "so", "well", "now", "please", "and", "but", "um", "uh", "oi", "here",
+}
+_WAKE_COMMAND_WORDS = {
+    "open", "close", "quit", "launch", "play", "pause", "resume", "next",
+    "previous", "skip", "check", "show", "what", "when", "where", "who",
+    "how", "why", "run", "search", "browse", "research", "set", "remind",
+    "schedule", "book", "mute", "unmute", "wake", "sleep", "describe",
+    "take", "give", "tell", "make", "create", "read", "write", "build",
+    "deploy", "commit", "start", "stop", "please", "thanks", "thank",
+}
+
+
+def _variant_wake_hit(t_padded: str, variant: str) -> bool:
+    """Context-gated match for a single phonetic variant in padded text."""
+    if t_padded == f" {variant} ":
+        return True  # the whole utterance is the (misheard) name
+    needle = f" {variant} "
+    start = 0
+    while True:
+        idx = t_padded.find(needle, start)
+        if idx == -1:
+            return False
+        left = t_padded[:idx].rstrip()
+        right = t_padded[idx + len(needle):].lstrip()
+        before = left.split(" ")[-1] if left else None
+        after = right.split(" ")[0] if right else None
+        left_ok = before is None or before in _WAKE_GREETINGS
+        right_ok = after is None or after in _WAKE_COMMAND_WORDS
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def matches_wake_phrase(text: str) -> bool:
+    """Wake-word match incl. common misrecognitions of 'FixO' (Phase 1.3).
+
+    Unambiguous phrases (WAKE_PHRASES) match anywhere; ambiguous phonetic
+    variants require wake context (GAP B) so ordinary speech doesn't wake him.
+    """
+    raw = re.sub(r"[,.!?;:]", " ", text.lower().strip())
+    if _phrase_hit(raw, WAKE_PHRASES):
+        return True
+    t_padded = " " + re.sub(r"\s+", " ", raw) + " "
+    for v in FIXO_PHONETIC_VARIANTS:
+        if _variant_wake_hit(t_padded, v):
+            return True
+    return False
+
+
+def matches_sleep_command(text: str) -> bool:
+    """Sleep-command match on final utterances (Phase 1.3)."""
+    return _phrase_hit(text, SLEEP_PHRASES)
+
+
+_FILLER_WORDS = ("excuse me", "hey", "hi", "hello", "okay", "ok",
+                   "ahem", "yo", "oh")
+
+
+def strip_wake_phrase(text: str) -> str:
+    """Remove a leading wake phrase, returning any trailing command (Phase 4.0).
+
+    "Hey Fixo, open terminal" -> "open terminal"; "Hey Fixo" -> "".
+    Longest-phrase-first so "hey fixo" wins over bare "fixo"; one filler
+    ("hey", "hi", ...) may precede the trigger ("hey fisica, play jazz").
+    Returns "" when nothing safe can be split off (wake only).
+    """
+    t = re.sub(r"[,.!?;:]", " ", (text or "").lower().strip())
+    t = re.sub(r"\s+", " ", t)
+    candidates = sorted(WAKE_PHRASES + FIXO_PHONETIC_VARIANTS,
+                        key=len, reverse=True)
+    for _ in range(3):
+        for p in candidates:
+            if t == p:
+                return ""
+            if t.startswith(p + " "):
+                return t[len(p):].strip(" ,")
+        for f in _FILLER_WORDS:
+            if t == f:
+                return ""
+            if t.startswith(f + " "):
+                t = t[len(f):].strip()
+                break
+        else:
+            return ""
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # LLM Intent Classifier (replaces keyword-based action detection)
 # ---------------------------------------------------------------------------
 
@@ -968,7 +1317,7 @@ async def classify_intent(text: str) -> dict:
             model=DEFAULT_CHAT_MODEL,
             max_tokens=100,
             system=(
-                "Classify this voice command. The user is talking to JARVIS, an AI assistant that can:\n"
+                "Classify this voice command. The user is talking to FixO, an AI assistant that can:\n"
                 "- Open Terminal and run a coding workspace\n"
                 "- Open Chrome browser for web searches and URLs\n"
                 "- Build software projects via a coding workspace in Terminal\n"
@@ -1073,6 +1422,8 @@ def extract_action(response: str) -> tuple[str, dict | None]:
     if match:
         action_type = match.group(1).lower().strip()
         action_target = match.group(2).strip()
+        # Strip trailing punctuation to fix AppleScript app targeting (e.g., "Spotify." -> "Spotify")
+        action_target = _action_re.sub(r'[\.\!\?\;\:]+$', '', action_target).strip()
         clean_text = response[:match.start()].strip()
 
         # Sanitize and validate action
@@ -1170,8 +1521,8 @@ def _find_project_dir(project_name: str) -> str | None:
 async def _execute_prompt_project(project_name: str, prompt: str, work_session: WorkSession, ws, dispatch_id: int = None, history: list[dict] = None, voice_state: dict = None):
     """Dispatch a prompt to the coding workspace in a project directory.
 
-    Runs entirely in the background. JARVIS returns to conversation mode
-    immediately. When the task finishes, JARVIS interrupts to report.
+    Runs entirely in the background. FixO returns to conversation mode
+    immediately. When the task finishes, FixO interrupts to report.
     """
     task_start_time = time.time()
     try:
@@ -1232,7 +1583,7 @@ async def _execute_prompt_project(project_name: str, prompt: str, work_session: 
                         model=DEFAULT_CHAT_MODEL,
                         max_tokens=150,
                         system=(
-                            "You are JARVIS reporting back on what you found or built in a project. "
+                            "You are FixO reporting back on what you found or built in a project. "
                             "Speak in first person — 'I found', 'I built', 'I reviewed'. "
                             "Start with 'Sir, ' to get the user's attention. "
                             "Be specific but concise — highlight the key findings or actions taken. "
@@ -1254,7 +1605,7 @@ async def _execute_prompt_project(project_name: str, prompt: str, work_session: 
         user_last_spoke = voice_state.get("last_user_time", 0.0) if voice_state else 0.0
         if user_last_spoke > task_start_time and (time.time() - user_last_spoke < 3):
             log.info(f"Skipping dispatch audio for {project_name} — user spoke recently")
-            # Result is still stored in history below so JARVIS can reference it
+            # Result is still stored in history below so FixO can reference it
         else:
             audio = await synthesize_speech(strip_markdown_for_tts(msg))
             if ws:
@@ -1269,7 +1620,7 @@ async def _execute_prompt_project(project_name: str, prompt: str, work_session: 
                 except Exception as e:
                     log.error(f"Dispatch audio send failed: {e}")
 
-        # Store dispatch result in conversation history so JARVIS remembers it
+        # Store dispatch result in conversation history so FixO remembers it
         if history is not None:
             history.append({"role": "assistant", "content": f"[Dispatch result for {project_name}]: {msg}"})
 
@@ -1300,7 +1651,7 @@ async def self_work_and_notify(session: WorkSession, prompt: str, ws):
                 summary = await brain.generate(
                     model=DEFAULT_CHAT_MODEL,
                     max_tokens=100,
-                    system="You are JARVIS. Summarize what you just completed in 1 sentence. First person — 'I built', 'I set up'. No markdown. Never mention the coding engine by name.",
+                    system="You are FixO. Summarize what you just completed in 1 sentence. First person — 'I built', 'I set up'. No markdown. Never mention the coding engine by name.",
                     messages=[{"role": "user", "content": f"Coding workspace completed:\n{full_response[:2000]}"}],
                 )
                 msg = summary.choices[0].message.content
@@ -1313,7 +1664,7 @@ async def self_work_and_notify(session: WorkSession, prompt: str, ws):
                     await ws.send_json({"type": "status", "state": "speaking"})
                     await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": msg})
                     await ws.send_json({"type": "status", "state": "idle"})
-                    log.info(f"JARVIS: {msg}")
+                    log.info(f"FixO: {msg}")
             except Exception:
                 pass
     except Exception as e:
@@ -1322,6 +1673,7 @@ async def self_work_and_notify(session: WorkSession, prompt: str, ws):
 
 # Smart greeting — track last greeting to avoid re-greeting on reconnect
 _last_greeting_time: float = 0
+_has_greeted_session: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1329,70 +1681,24 @@ _last_greeting_time: float = 0
 # ---------------------------------------------------------------------------
 
 async def synthesize_speech(text: str) -> Optional[bytes]:
-    """Generate speech audio from text using local macOS voice synthesis."""
+    """Generate speech audio via the TTS engine chain (kokoro -> say, Phase 2.1)."""
+    clean_text = tts.sanitize_for_tts(text)
+    log.info(f"Synthesizing speech: {clean_text[:40]}...")
+    await tts.duck_spotify()  # Phase 2.3: music down while speaking
+    audio_bytes, engine = await tts.synthesize(clean_text)
+    if audio_bytes:
+        log.info(f"Synthesis complete via {engine}: {len(audio_bytes)} bytes")
+        _session_tokens["tts_calls"] += 1
+        _append_usage_entry(0, 0, "tts")
+        return audio_bytes
+
+    # All engines failed — final fallback: play directly on host speakers
+    log.error(f"All TTS engines failed (last={engine}); falling back to host playback")
     try:
         import subprocess
-        import tempfile
-        from pathlib import Path
-
-        # Sanitize speech text for macOS TTS (Daniel voice)
-        clean_text = text
-        # Never read out raw URLs over voice
-        clean_text = re.sub(r'https?://\S+', '', clean_text)
-        # Strip long code blocks from voice output
-        clean_text = re.sub(r'```[\s\S]*?```', 'code implementation provided in chat', clean_text)
-        # If Devanagari script is present, replace or transliterate
-        if any('\u0900' <= c <= '\u097f' for c in clean_text):
-            clean_text = clean_text.replace("गुरुत्वाकर्षण", "Gurutvaakarshan")
-            clean_text = re.sub(r'[\u0900-\u097F]+', '', clean_text)
-        
-        clean_text = re.sub(r'[\*\_~`#\[\]\(\)]', ' ', clean_text)
-        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
-        if not clean_text:
-            clean_text = "Task complete, sir."
-
-        # Create a temporary file to store the WAV output
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp_path = tmp.name
-
-        try:
-            # Use 'say' to generate WAV audio
-            # 44100 is higher quality and more standard for browsers
-            log.info(f"Synthesizing speech locally: {clean_text[:40]}...")
-            process = await asyncio.create_subprocess_exec(
-                "say", clean_text, "-o", tmp_path, "--data-format=LEI16@44100",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await process.communicate()
-            
-            if process.returncode != 0:
-                log.error(f"Local 'say' command failed: {stderr.decode()}")
-                raise RuntimeError("say command failed")
-
-            path = Path(tmp_path)
-            if path.exists() and path.stat().st_size > 0:
-                audio_bytes = path.read_bytes()
-                log.info(f"Synthesis complete: {len(audio_bytes)} bytes")
-                _session_tokens["tts_calls"] += 1
-                _append_usage_entry(0, 0, "tts")
-                return audio_bytes
-            else:
-                log.error(f"Synthesis output file missing or empty: {tmp_path}")
-        finally:
-            if Path(tmp_path).exists():
-                try:
-                    Path(tmp_path).unlink()
-                except Exception:
-                    pass
-
-    except Exception as e:
-        log.error(f"Local TTS synthesis failed: {e}")
-        # Final fallback: just play it directly on the host speakers
-        try:
-            subprocess.Popen(["say", text])
-        except Exception:
-            pass
+        subprocess.Popen(["say", text])
+    except Exception:
+        pass
     return None
 
 
@@ -1402,6 +1708,151 @@ async def synthesize_speech(text: str) -> Optional[bytes]:
 # LLM Response
 # ---------------------------------------------------------------------------
 
+async def _build_chat_context(
+    text: str,
+    task_mgr: ClaudeTaskManager,
+    projects: list[dict],
+    conversation_history: list[dict],
+    last_response: str = "",
+    session_summary: str = "",
+) -> tuple[list[dict], str, str, int]:
+    """Shared prompt/context builder for chat responses.
+
+    Returns (messages, system, target_model, max_tokens).
+    """
+    if not brain.is_ready():
+        return [], "", "", 0
+
+    now = datetime.now()
+    current_time = now.strftime("%A, %B %d, %Y at %I:%M %p")
+    weather_info = _ctx_cache.get("weather", "Weather data unavailable.")
+    screen_ctx = _ctx_cache["screen"]
+    calendar_ctx = _ctx_cache["calendar"]
+    mail_ctx = _ctx_cache["mail"]
+    lookup_status = get_lookup_status()
+
+    is_local = USE_LOCAL_BRAIN or brain.fast_brain.startswith("ollama/")
+
+    if is_local:
+        system = f"""You are FixO — Just A Rather Very Intelligent System, {USER_NAME}'s AI assistant.
+Current time: {current_time}.
+Context: {screen_ctx or 'desktop'} | {calendar_ctx or 'no upcoming events'}
+Instructions:
+- Speak in 1-2 concise, elegant British sentences with understated dry wit.
+- Address {USER_NAME} as sir naturally.
+- Output direct spoken dialogue only. No markdown, no URLs, no lists.
+- DO NOT output any action tags for general conversation, advice, or answering questions."""
+    else:
+        system = FixO_SYSTEM_PROMPT.format(
+            current_time=current_time,
+            weather_info=weather_info,
+            screen_context=screen_ctx or "Not checked yet.",
+            calendar_context=calendar_ctx,
+            mail_context=mail_ctx,
+            active_tasks=task_mgr.get_active_tasks_summary(),
+            dispatch_context=dispatch_registry.format_for_prompt(),
+            known_projects=format_projects_for_prompt(projects),
+            user_name=USER_NAME,
+            project_dir=PROJECT_DIR,
+        )
+        if lookup_status:
+            system += f"\n\nACTIVE LOOKUPS:\n{lookup_status}\nIf asked about progress, report this status."
+
+    memory_ctx = build_memory_context(text)
+    if memory_ctx and not is_local:
+        system += f"\n\nFixO MEMORY:\n{memory_ctx}"
+
+    try:
+        from memory_graph import query_graph_context
+        graph_ctx = query_graph_context(text)
+        if graph_ctx:
+            system += f"\n{graph_ctx}"
+    except Exception:
+        pass
+
+    global _last_research_record
+    if _last_research_record.get("topic") and (time.time() - _last_research_record.get("time", 0)) < 3600:
+        r_topic = _last_research_record["topic"]
+        r_sum = _last_research_record.get("summary", "")
+        r_full = _last_research_record.get("full_text", "")[:1200]
+        system += f"\n\nRECENT RESEARCH KNOWLEDGE (Topic: {r_topic}):\nExecutive Summary: {r_sum}\nKey Findings: {r_full}\nUse these exact facts when the user asks about the research or findings."
+
+    if session_summary and not is_local:
+        system += f"\n\nSESSION CONTEXT (earlier in this conversation):\n{session_summary}"
+
+    if last_response:
+        system += f'\n\nYOUR LAST RESPONSE (do not repeat this phrase or tone):\n"{last_response[:150]}"'
+
+    messages = conversation_history[-20:]
+    if not messages or messages[-1].get("content") != text:
+        messages = messages + [{"role": "user", "content": text}]
+
+    reasoning_keywords = [
+        "think step by step", "deep analysis", "solve this complex",
+        "detailed architecture", "mathematical proof", "deep reasoning",
+        "deeply reason", "think through"
+    ]
+    is_complex = any(w in text.lower() for w in reasoning_keywords)
+
+    if USE_LOCAL_BRAIN or brain.fast_brain.startswith("ollama/"):
+        if is_complex:
+            target_model = ANALYTICAL_MODEL if (not ANALYTICAL_MODEL.startswith("ollama/") or ALLOW_LOCAL_FALLBACK) else brain.soul_brain
+            max_tok = 300
+        else:
+            target_model = brain.fast_brain
+            max_tok = 120
+    else:
+        target_model = brain.fast_brain
+        max_tok = 250
+        if is_complex:
+            target_model = brain.soul_brain
+
+    return messages, system, target_model, max_tok
+
+
+async def generate_response_stream(text, task_mgr, projects, conversation_history,
+                                   last_response="", session_summary=""):
+    """Streaming chat response: yields complete sentences as they form (Phase 2.2)."""
+    messages, system, target_model, max_tok = await _build_chat_context(
+        text, task_mgr, projects, conversation_history,
+        last_response=last_response, session_summary=session_summary)
+    if not messages:
+        yield "My Groq and Gemini keys still need configuring, sir."
+        return
+
+    full = []
+    raw_text = ""
+    asm = tts.SentenceAssembler()
+    try:
+        async for d in brain.generate_stream(
+            messages=messages, system=system, model=target_model, max_tokens=max_tok
+        ):
+            raw_text += d
+            for sentence in asm.add(d):
+                full.append(sentence)
+                yield ("sentence", sentence)
+        rest = asm.flush()
+        if rest:
+            full.append(rest)
+            yield ("sentence", rest)
+            
+        yield ("raw", raw_text)
+    except Exception as e:
+        log.error(f"generate_response_stream error: {e}")
+        if not full:
+            yield ("sentence", "Apologies, sir. I'm having trouble connecting to my language systems.")
+            return
+
+    # Anti-repetition filter on the assembled text (parity with generate_response)
+    resp_text = " ".join(full)
+    if last_response:
+        repetitive_phrases = ["steaming cup of tea", "good cup of tea", "cup of tea", "stark industries lab"]
+        if any(p in resp_text.lower() for p in repetitive_phrases) and any(p in last_response.lower() for p in repetitive_phrases):
+            resp_text = re.sub(
+                r'(?:It will be a journey best enjoyed with a steaming cup of tea\.\s*|A journey best enjoyed with a steaming cup of tea\.\s*|It\'s a journey best taken with a good cup of tea\.\s*|Just the usual, sir\.\s*)',
+                '', resp_text, flags=re.I).strip()
+
+
 async def generate_response(
     text: str,
     task_mgr: ClaudeTaskManager,
@@ -1410,7 +1861,7 @@ async def generate_response(
     last_response: str = "",
     session_summary: str = "",
 ) -> str:
-    """Generate a JARVIS response using the Brain."""
+    """Generate a FixO response using the Brain."""
     if not brain.is_ready():
         return "My Groq and Gemini keys still need configuring, sir."
 
@@ -1431,7 +1882,7 @@ async def generate_response(
     is_local = USE_LOCAL_BRAIN or brain.fast_brain.startswith("ollama/")
 
     if is_local:
-        system = f"""You are JARVIS — Just A Rather Very Intelligent System, {USER_NAME}'s AI assistant.
+        system = f"""You are FixO — Just A Rather Very Intelligent System, {USER_NAME}'s AI assistant.
 Current time: {current_time}.
 Context: {screen_ctx or 'desktop'} | {calendar_ctx or 'no upcoming events'}
 Instructions:
@@ -1440,7 +1891,7 @@ Instructions:
 - Output direct spoken dialogue only. No markdown, no URLs, no lists.
 - DO NOT output any action tags for general conversation, advice, or answering questions."""
     else:
-        system = JARVIS_SYSTEM_PROMPT.format(
+        system = FixO_SYSTEM_PROMPT.format(
             current_time=current_time,
             weather_info=weather_info,
             screen_context=screen_ctx or "Not checked yet.",
@@ -1458,7 +1909,7 @@ Instructions:
     # Inject relevant memories and tasks
     memory_ctx = build_memory_context(text)
     if memory_ctx and not is_local:
-        system += f"\n\nJARVIS MEMORY:\n{memory_ctx}"
+        system += f"\n\nFixO MEMORY:\n{memory_ctx}"
 
     # Inject Knowledge Graph Context from memory_graph
     try:
@@ -1481,7 +1932,7 @@ Instructions:
     if session_summary and not is_local:
         system += f"\n\nSESSION CONTEXT (earlier in this conversation):\n{session_summary}"
 
-    # Self-awareness — remind JARVIS of last response to avoid repetition
+    # Self-awareness — remind FixO of last response to avoid repetition
     if last_response:
         system += f'\n\nYOUR LAST RESPONSE (do not repeat this phrase or tone):\n"{last_response[:150]}"'
 
@@ -1504,11 +1955,11 @@ Instructions:
 
     if USE_LOCAL_BRAIN or brain.fast_brain.startswith("ollama/"):
         if is_complex:
-            target_model = "ollama/jarvis-qwen-think"
+            target_model = ANALYTICAL_MODEL if (not ANALYTICAL_MODEL.startswith("ollama/") or ALLOW_LOCAL_FALLBACK) else brain.soul_brain
             max_tok = 300
             log.info(f"Routing to LOCAL BRAIN THINK ({target_model}) for complex query")
         else:
-            target_model = brain.fast_brain  # ollama/jarvis-gemma (fast, no-think)
+            target_model = brain.fast_brain
             max_tok = 120
             log.info(f"Routing to LOCAL BRAIN FAST ({target_model}) for quick interaction")
     else:
@@ -1561,6 +2012,8 @@ task_manager = ClaudeTaskManager(max_concurrent=3)
 cached_projects: list[dict] = []
 recently_built: list[dict] = []  # [{"name": str, "path": str, "time": float}]
 dispatch_registry = DispatchRegistry()
+from tracking import SuccessTracker  # noqa: E402  (fixes latent NameError: was used, never defined)
+success_tracker = SuccessTracker()
 
 # Usage tracking — logs every call with timestamp, persists to disk
 _USAGE_FILE = Path(__file__).parent / "data" / "usage_log.jsonl"
@@ -1735,10 +2188,128 @@ return windowList
     log.info("Context refresh thread started")
 
 
+async def _diagnose_failure(sess_info: dict) -> dict:
+    """Phase 4.2: one-line cause + suggested fix for a failed build.
+
+    Never raises — falls back to a generic post-mortem offer.
+    """
+    fallback = {"line": "I'm standing by if you want a post-mortem.",
+                "card": None}
+    try:
+        dispatch_id = sess_info.get("dispatch_id")
+        detail = ""
+        if dispatch_id:
+            rec = dispatch_registry.get(dispatch_id)
+            if rec:
+                detail = (rec.get("response") or rec.get("summary") or "")[-800:]
+        if not detail.strip():
+            return fallback
+        resp = await brain.generate(
+            model=DEFAULT_CHAT_MODEL,
+            max_tokens=80,
+            system=("You are FixO. Given a failed build's trailing output, "
+                    "reply with EXACTLY two short lines: 'Cause: <one clause>' "
+                    "then 'Fix: <one concrete action>'. British brevity. No preamble."),
+            messages=[{"role": "user", "content": detail}],
+        )
+        text = (resp.choices[0].message.content or "").strip()
+        if not text:
+            return fallback
+        first = text.split("\n")[0].strip()
+        return {"line": f"{first} Say the word and I'll dig in.",
+                "card": {"id": f"diag_{int(time.time())}",
+                         "role": "fixo", "text": text,
+                         "timestamp": datetime.now().strftime("%H:%M:%S"),
+                         "model": "fixo/diagnosis"}}
+    except Exception as e:
+        log.debug(f"diagnosis fallback: {e}")
+        return fallback
+
+async def _compose_meeting_prep(title: str) -> dict:
+    """Phase 4.2: one-line brief + context card for an upcoming meeting."""
+    try:
+        from memory_graph import query_graph_context
+        ctx = await asyncio.to_thread(query_graph_context, title)
+        related = search_tasks(title)[:3]
+    except Exception as e:
+        log.debug(f"meeting prep context: {e}")
+        ctx, related = "", []
+    line = f"'{title}' is coming up, sir."
+    card_lines = []
+    if ctx and ctx.strip():
+        card_lines.append(f"Background: {ctx.strip()[:400]}")
+    for t in related:
+        card_lines.append(f"• Open task: {t.get('title', '')}")
+    card = None
+    if card_lines:
+        card = {"id": f"prep_{int(time.time())}", "role": "fixo",
+                "text": f"Meeting prep — {title}\n" + "\n".join(card_lines),
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "model": "fixo/prep"}
+        line += " I've pulled the background onto your screen."
+    return {"line": line, "card": card}
+
+async def _compose_briefing() -> dict:
+    """Phase 4.2: morning briefing — calendar, tasks, overnight builds."""
+    try:
+        events = await get_todays_events()
+        tasks = get_open_tasks()
+        recent = dispatch_registry.get_recent(limit=5)
+    except Exception as e:
+        log.debug(f"briefing sources: {e}")
+        events, tasks, recent = [], [], []
+    facts = []
+    day_events = [e for e in (events or []) if not e.get("all_day")]
+    facts.append(f"Calendar: {len(day_events)} event(s) today" +
+                 (" — first: " + str(day_events[0].get("title", "")) if day_events else ""))
+    facts.append(f"Open tasks: {len(tasks or [])}")
+    # Phase 4.3b: goal progress for projects carrying goal-tagged tasks
+    try:
+        goal_projects = sorted({t.get("project") for t in (tasks or [])
+                                if t.get("project")})
+        for gp in goal_projects[:2]:
+            prog = get_goal_progress(gp)
+            if prog["total"]:
+                facts.append(f"{gp}: {prog['percent']}% done "
+                             f"({prog['done']}/{prog['total']})")
+    except Exception as e:
+        log.debug(f"briefing goals: {e}")
+    built = [r for r in (recent or []) if r.get("status") == "completed"]
+    failed = [r for r in (recent or []) if r.get("status") in ("failed", "killed", "timeout")]
+    if built:
+        facts.append("Finished overnight: " + ", ".join(r.get("project_name", "?") for r in built[:3]))
+    if failed:
+        facts.append("Needs attention: " + ", ".join(r.get("project_name", "?") for r in failed[:3]))
+    text = "Good morning, sir. " + " ".join(facts) + "."
+    try:
+        resp = await brain.generate(
+            model=DEFAULT_CHAT_MODEL, max_tokens=90,
+            system=("You are FixO. Compress these morning facts into 2 elegant "
+                    "British-butler sentences addressed to sir. Keep every fact, drop nothing."),
+            messages=[{"role": "user", "content": text}])
+        spoken = (resp.choices[0].message.content or "").strip() or text
+    except Exception:
+        spoken = text
+    return {"line": spoken,
+            "card": {"id": f"brief_{datetime.now().strftime('%Y%m%d')}", "role": "fixo",
+                     "text": "Morning briefing\n" + "\n".join(f"• {f}" for f in facts),
+                     "timestamp": datetime.now().strftime("%H:%M:%S"),
+                     "model": "fixo/briefing"}}
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     global cached_projects, _chat_history
     cached_projects = []
+
+    # Check for legacy database and auto-migrate if present
+    try:
+        from migrate_db import run_migration
+        mig_res = run_migration()
+        if mig_res.get("status") == "success":
+            log.info(f"Auto-migrated legacy database: {mig_res}")
+    except Exception as e:
+        log.warning(f"Database auto-migration check error: {e}")
 
     # Initialize persistent Knowledge Graph and load messages for active session
     try:
@@ -1752,9 +2323,315 @@ async def lifespan(application: FastAPI):
 
     # Start context refresh in a separate thread (never touches event loop)
     _refresh_context_sync()
+
+    # Phase 3.1: validate role models exist locally; warm the intent model
+    try:
+        report = await asyncio.to_thread(local_models.probe_role_models, True)
+        missing = [r for r, v in report.items() if not v["ok"]]
+        if missing:
+            log.warning(f"Role model probe — missing: {missing}")
+            record_activity(category="system", title="Role models missing",
+                            details=", ".join(missing), status="warning")
+        else:
+            log.info("Role model probe: all configured models available")
+    except Exception as e:
+        log.warning(f"Role model probe error (non-fatal): {e}")
+
+    # Phase 3.4: seed the intent few-shot corpus
+    try:
+        n = await asyncio.to_thread(intent_router.seed_examples_if_empty)
+        if n:
+            log.info(f"Seeded {n} intent examples")
+    except Exception as e:
+        log.warning(f"intent seed error (non-fatal): {e}")
+
+    # Warm the intent model only if local fallback is explicitly allowed
+    if ALLOW_LOCAL_FALLBACK and intent_router.INTENT_MODEL.startswith("ollama/"):
+        async def _warm_intent():
+            note = await asyncio.to_thread(local_models._warm_ollama,
+                                           intent_router.INTENT_MODEL.split("/", 1)[1])
+            log.info(f"Intent model warmup: {note}")
+        asyncio.create_task(_warm_intent())
+
+    # Warm the TTS engine chain in the background (Phase 2.1)
+    try:
+        asyncio.create_task(tts.warmup())
+
+        async def _preseed_tts():
+            await tts.warmup()
+            await asyncio.to_thread(tts.preseed_cache)
+            record_activity(category="system", title="Voice engines warm",
+                            details="Kokoro loaded, phrase cache primed")
+        asyncio.create_task(_preseed_tts())
+    except Exception as e:
+        log.warning(f"TTS warmup error (non-fatal): {e}")
+
+    # Pre-flight macOS permission checks
+    try:
+        from applescript import check_permissions_preflight
+        perm_results = await check_permissions_preflight(timeout=2.0)
+        for svc, info in perm_results.items():
+            if info["status"] != "granted":
+                log.warning(f"⚠️ macOS Permission Notice for {info['name']}: {info.get('guidance')}")
+                record_activity(
+                    category="system",
+                    title=f"Permission Check: {info['name']}",
+                    details=info.get("guidance", "Permission required"),
+                    status="warning",
+                )
+            else:
+                log.info(f"✅ macOS Permission verified: {info['name']}")
+    except Exception as e:
+        log.warning(f"Permission preflight error: {e}")
+
+    async def _briefing_ticker():
+        """Phase 4.2: fire the morning briefing once per day at FIXO_BRIEF_HOUR."""
+        while True:
+            try:
+                now = datetime.now()
+                hour = int(os.getenv("FIXO_BRIEF_HOUR", "8"))
+                nxt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+                if nxt <= now:
+                    nxt += timedelta(days=1)
+                await asyncio.sleep((nxt - now).total_seconds())
+                if ambient.blocked():
+                    continue
+                brief = await _compose_briefing()
+                ambient.queue.push(f"brief_{nxt.strftime('%Y%m%d')}", brief["line"],
+                                   card=brief["card"], priority=4,
+                                   ttl_s=6 * 3600)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.debug(f"briefing ticker: {e}")
+                await asyncio.sleep(600)
+
+    async def _trend_ticker():
+        """Phase 4.3a: weekly correction-trend summary (Mondays ~9am)."""
+        while True:
+            try:
+                now = datetime.now()
+                # next Monday 09:00
+                days_ahead = (0 - now.weekday()) % 7 or 7
+                nxt = (now + timedelta(days=days_ahead)).replace(
+                    hour=9, minute=0, second=0, microsecond=0)
+                await asyncio.sleep((nxt - now).total_seconds())
+                if ambient.blocked():
+                    continue
+                line = intent_router.trend_line()
+                if line:
+                    ambient.queue.push(f"trend_{nxt.strftime('%Y%m%d')}", line,
+                                       priority=2, ttl_s=12 * 3600)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.debug(f"trend ticker: {e}")
+                await asyncio.sleep(600)
+
+    # Start Work Mode Session Watcher
+    try:
+        from work_mode import session_watcher
+
+        async def _on_session_changed(sess_info: dict):
+            status = sess_info.get("status", "")
+            project = sess_info.get("project_name", "Project")
+            status_category = "success" if status == "completed" else ("error" if status in ("killed", "failed") else "info")
+            record_activity(
+                category="work_mode",
+                title=f"Session {project}: {status}",
+                details=f"Work mode session for {project} status changed to {status}",
+                status=status_category,
+            )
+            await task_manager._notify({
+                "type": "session_update",
+                "session": sess_info,
+            })
+            # Ambient: announce build completions/failures (Phase 3.5)
+            # Phase 4.2: watched projects get priority + failure diagnosis
+            watched = ambient.match_watch(project)
+            if status == "completed":
+                if watched:
+                    ambient.unwatch(watched.key)
+                    ambient.queue.push(f"session_{project}_done",
+                                       f"{watched.label} is finished, sir. Shall I show you the result?",
+                                       priority=9)
+                else:
+                    ambient.queue.push(f"session_{project}_done",
+                                       f"{project} is finished, sir. Shall I show you the result?", priority=6)
+            elif status in ("failed", "killed"):
+                diagnosis = await _diagnose_failure(sess_info)
+                if watched:
+                    ambient.unwatch(watched.key)
+                    ambient.queue.push(f"session_{project}_fail",
+                                       f"{watched.label} ran into trouble, sir. {diagnosis['line']}",
+                                       card=diagnosis["card"], priority=9)
+                else:
+                    ambient.queue.push(f"session_{project}_fail",
+                                       f"{project} ran into trouble, sir. {diagnosis['line']}",
+                                       card=diagnosis["card"], priority=7)
+
+        session_watcher.add_listener(_on_session_changed)
+        session_watcher.start()
+    except Exception as e:
+        log.warning(f"SessionWatcher startup error: {e}")
+
+    # Start Multi-Agent Orchestrator
+    try:
+        from orchestrator import orchestrator
+
+        async def _on_orchestrator_event(event_type: str, data: dict):
+            if event_type == "plan_update":
+                plan_id = data.get("plan_id")
+                status = data.get("status")
+                record_activity(
+                    category="plan",
+                    title=f"Plan #{plan_id}: {status}",
+                    details=f"Plan status updated to {status}",
+                    status="success" if status == "completed" else ("error" if status in ("failed", "needs_review") else "info"),
+                )
+                if status == "completed":
+                    ambient.queue.push(f"plan_{plan_id}_done",
+                                       f"Plan {plan_id} is complete, sir.", priority=5)
+                elif status in ("failed", "needs_review"):
+                    ambient.queue.push(f"plan_{plan_id}_review",
+                                       f"Plan {plan_id} needs your eye, sir.", priority=7)
+            elif event_type == "task_update":
+                task_id = data.get("task_id")
+                status = data.get("status")
+                record_activity(
+                    category="task",
+                    title=f"Task #{task_id}: {status}",
+                    details=f"Task status updated to {status}",
+                    status="success" if status == "completed" else "info",
+                )
+            elif event_type == "skill_used":
+                skill_name = data.get("skill_name")
+                record_activity(
+                    category="skill",
+                    title=f"Skill Injected: {skill_name}",
+                    details=f"Dispatched task with skill {skill_name}",
+                    status="info",
+                )
+
+            await task_manager._notify({
+                "type": event_type,
+                "data": data,
+            })
+
+        orchestrator.add_listener(_on_orchestrator_event)
+        orchestrator.start()
+    except Exception as e:
+        log.warning(f"Orchestrator startup error: {e}")
+
+    # ── Ambient proactivity (Phase 3.5): delivery loop + calendar ticker ──
+    async def _ambient_deliver(item):
+        for ws in list(task_manager._websockets):
+            try:
+                audio = await synthesize_speech(item.text)
+                if audio:
+                    await ws.send_json({"type": "status", "state": "speaking"})
+                    await ws.send_json({"type": "audio",
+                                        "data": base64.b64encode(audio).decode(),
+                                        "text": item.text})
+                if item.card:
+                    await ws.send_json({"type": "chat_event", "message": item.card})
+                record_activity(category="system", title="Proactive", details=item.text[:120])
+            except Exception as e:
+                log.debug(f"ambient deliver: {e}")
+
+    async def _ambient_loop():
+        while True:
+            try:
+                await asyncio.sleep(10)
+                if ambient.blocked():
+                    continue
+                item = ambient.queue.pop_due(time.time())
+                if item:
+                    await _ambient_deliver(item)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.debug(f"ambient loop: {e}")
+
+    async def _calendar_ticker():
+        while True:
+            try:
+                await asyncio.sleep(300)
+                if ambient.blocked():
+                    continue
+                ev = await get_next_event()
+                if not ev:
+                    continue
+                starts = ev.get("start_dt")
+                if not isinstance(starts, datetime):
+                    continue
+                mins = (starts - datetime.now()).total_seconds() / 60
+                if 0 < mins <= 10:
+                    title = ev.get("title", "an event")
+                    key = f"cal_{title}_{starts.isoformat()}"
+                    ambient.queue.push(key, f"Your appointment '{title}' starts in {int(mins)} minutes, sir.",
+                                       priority=5)
+                elif 10 < mins <= int(os.getenv("FIXO_PREP_MIN", "30")):
+                    # Phase 4.2: meeting prep — context card ahead of time
+                    title = ev.get("title", "an event")
+                    key = f"prep_{title}_{starts.isoformat()}"
+                    if key not in ambient.queue.pending():
+                        prep = await _compose_meeting_prep(title)
+                        ambient.queue.push(key, prep["line"], card=prep["card"], priority=4)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.debug(f"calendar ticker: {e}")
+
+    async def _evolution_ticker():
+        """Phase 3.4: periodically let the evolution engine patch templates
+        from accumulated failures (hourly, off the event loop)."""
+        while True:
+            try:
+                await asyncio.sleep(3600)
+                from evolution import TemplateEvolver
+                evolver = TemplateEvolver()
+                try:
+                    for task_type in ("dev", "landing_page", "bug_fix", "feature_add",
+                                      "api_integration", "refactor", "research_report"):
+                        version = await asyncio.to_thread(evolver.evolve_if_needed, task_type)
+                        if version:
+                            log.info(f"Evolution: {task_type} templates patched -> {version}")
+                            record_activity(category="system", title="Self-evolution",
+                                            details=f"{task_type} -> {version}")
+                finally:
+                    evolver.close()
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.debug(f"evolution ticker: {e}")
+
+    ambient_tasks = [asyncio.create_task(_ambient_loop()),
+                     asyncio.create_task(_calendar_ticker()),
+                     asyncio.create_task(_evolution_ticker()),
+                     asyncio.create_task(_briefing_ticker()),
+                     asyncio.create_task(_trend_ticker())]
+    log.info("Ambient proactivity engaged")
+
     log.info("FixO server starting")
 
     yield
+
+    # Shutdown
+    try:
+        from work_mode import session_watcher
+        session_watcher.stop()
+    except Exception:
+        pass
+
+    try:
+        from orchestrator import orchestrator
+        orchestrator.stop()
+    except Exception:
+        pass
+
+    for t in ambient_tasks:
+        t.cancel()
 
 
 app = FastAPI(title="FixO Server", version="0.1.0", lifespan=lifespan)
@@ -1772,16 +2649,36 @@ app.add_middleware(
 
 @app.get("/api/health")
 async def health():
-    return {"status": "online", "name": "FixO", "version": "0.1.0"}
+    return {
+        "status": "online", "name": "FixO", "version": "0.1.0",
+        "native_stt": {"enabled": USE_NATIVE_STT, "supported": stt.ear_supported()},
+        "tts": tts.health(),
+        "intent_router": {"enabled": INTENT_ROUTER_ENABLED},
+    }
+
+
+@app.get("/api/intent/stats")
+async def api_intent_stats():
+    """Router telemetry: tier hit distribution, outcomes, learned examples."""
+    try:
+        return {"intent": intent_router.stats(), "ambient": ambient.stats()}
+    except Exception as e:
+        return {"error": str(e)[:200]}
 
 
 @app.get("/api/tts-test")
 async def tts_test():
-    """Generate a test audio clip for debugging."""
+    """Generate a test audio clip + engine/latency diagnostics (Phase 2.4)."""
+    t0 = time.time()
     audio = await synthesize_speech("Testing audio, sir.")
+    latency_ms = (time.time() - t0) * 1000
     if audio:
-        return {"audio": base64.b64encode(audio).decode()}
-    return {"audio": None, "error": "TTS failed"}
+        return {
+            "audio": base64.b64encode(audio).decode(),
+            "latency_ms": round(latency_ms, 1),
+            "health": tts.health(),
+        }
+    return {"audio": None, "error": "TTS failed", "latency_ms": round(latency_ms, 1)}
 
 
 @app.get("/api/usage")
@@ -1891,17 +2788,19 @@ def detect_action_fast(text: str) -> dict | None:
         "shut up", "shut the fuck up", "stop listening", "go to sleep",
         "be quiet", "turn off mic", "turn off the mic", "turn your mic off",
         "stop the mic", "stay in idle", "go to idle", "stay idle",
-        "mute mic", "mute", "quiet", "sleep"
+        "mute mic", "mute the mic", "mute the microphone", "mute", "quiet", "sleep"
     ]
-    if any(p == t or t.startswith(p) for p in sleep_phrases) or any(p in t for p in ["shut up", "shut the fuck up", "stop listening", "go to sleep", "be quiet"]):
+    # Bare words match exactly only — otherwise "mute the music" became sleep (Phase 3.6 fix)
+    sleep_exact_only = {"mute", "quiet", "sleep"}
+    if any(p == t or (p not in sleep_exact_only and t.startswith(p)) for p in sleep_phrases) or any(p in t for p in ["shut up", "shut the fuck up", "stop listening", "go to sleep", "be quiet"]):
         return {"action": "sleep"}
 
     wake_phrases = [
         "wake up", "wake up fixo", "listen fixo", "start listening",
         "are you there fixo", "fixo wake up",
-        "wake up jarvis", "listen jarvis", "are you there jarvis", "jarvis wake up"
+        "wake up fixo", "listen fixo", "are you there fixo", "fixo wake up"
     ]
-    exact_wake_words = ["hey fixo", "fixo", "hey jarvis", "jarvis"]
+    exact_wake_words = ["hey fixo", "fixo", "hey fixo", "fixo"]
     if any(p == t or t.startswith(p) for p in wake_phrases) or t in exact_wake_words:
         return {"action": "wake"}
 
@@ -1910,7 +2809,7 @@ def detect_action_fast(text: str) -> dict | None:
         "pause spotify", "pause the song", "pause song", "stop the music",
         "stop music", "stop the song", "stop song", "pause music", "pause the music",
         "stop playing", "pause the playback", "stop playback", "stop spotify",
-        "hey fixo stop the spotify", "hey jarvis stop the spotify", "stop the spotify", "pause playback",
+        "hey fixo stop the spotify", "hey fixo stop the spotify", "stop the spotify", "pause playback",
         "pause the track", "stop the track", "pause"
     ]
     if any(p in t for p in pause_phrases) or t in ("pause", "stop the song", "stop the music", "pause music", "stop song"):
@@ -2102,6 +3001,8 @@ def detect_action_fast(text: str) -> dict | None:
         app_raw = close_match.group(1).strip()
         # Don't match media words or generic system phrases
         non_app_words = ("it", "this", "that", "everything", "all", "the", "my", "song", "music", "playback", "track", "playing", "songs")
+        if any(k in app_raw.lower() for k in ("gods eye", "god's eye", "globe view", "globe")):
+            return {"action": "gev_view", "target": "core"}
         if app_raw not in non_app_words:
             from actions import APP_ALIASES
             normalized = app_raw.replace(" ", "").lower()
@@ -2197,10 +3098,81 @@ def detect_action_fast(text: str) -> dict | None:
             if len(app_raw) > 1 and not any(c in app_raw for c in ["?", "!", "."]):
                 return {"action": "open_app", "target": app_raw.title()}
 
+    # --- 15. God's Eye View (Planetary Globe / Surveillance) Fast Commands ---
+    if any(p in t for p in [
+        "open globe", "show globe", "switch to globe", "gods eye view", "god's eye view",
+        "show me the globe", "show earth", "open 3d earth", "planetary view", "satellite view", "tactical globe"
+    ]):
+        return {"action": "gev_view", "target": "globe"}
+
+    if any(p in t for p in [
+        "close globe", "hide globe", "back to core", "show arc reactor", "core view",
+        "show reactor", "return to core", "hide earth"
+    ]):
+        return {"action": "gev_view", "target": "core"}
+
+    if any(p in t for p in ["picture in picture", "pip view", "globe pip", "minimize globe"]):
+        return {"action": "gev_view", "target": "pip"}
+
+    if any(p in t for p in ["close gods eye", "close the gods eye", "exit gods eye", "hide gods eye", "close globe", "exit globe view", "close the globe"]):
+        return {"action": "gev_view", "target": "core"}
+
+    if any(p in t for p in ["reset globe", "zoom to globe", "orbital view", "globe reset"]):
+        return {"action": "gev_reset", "target": ""}
+
+    if any(p in t for p in ["thermal vision", "thermal mode", "flir vision", "flir mode", "flir sensor", "switch to flir", "switch to thermal", "flir optics"]):
+        return {"action": "gev_sensor", "target": "flir"}
+
+    if any(p in t for p in ["night vision", "night mode", "nvg mode", "nvg vision", "nvg sensor", "switch to nvg"]):
+        return {"action": "gev_sensor", "target": "nvg"}
+
+    if any(p in t for p in ["surveillance mode", "crt vision", "crt mode", "recon mode", "surveillance sensor"]):
+        return {"action": "gev_sensor", "target": "surveillance"}
+
+    if any(p in t for p in ["normal vision", "standard mode", "reset optics", "normal view", "normal sensor"]):
+        return {"action": "gev_sensor", "target": "normal"}
+
+    # Fly to location on globe
+    fly_match = re.match(r'^(?:fly\s+to|navigate\s+to|zoom\s+to|zoom\s+in\s+(?:on|to)?|zoom\s+on|go\s+to|show\s+me|take\s+me\s+to)\s+(.+?)(?:\s+on\s+(?:the\s+)?globe|\s+on\s+earth)?$', t)
+    if fly_match:
+        dest = fly_match.group(1).strip()
+        dest = re.sub(r'\s+on\s+(?:the\s+)?(?:globe|earth)$', '', dest).strip()
+        dest = re.sub(r'^(?:the\s+)', '', dest).strip()
+        if dest and len(dest) > 1 and dest.lower() not in ("globe", "earth", "world", "screen"):
+            return {"action": "gev_fly", "target": dest}
+
+    # Track flight or satellite
+    track_match = re.match(r'^track\s+(?:flight|aircraft|plane|satellite|orbit)?\s*([a-zA-Z0-9_\-\s]+)$', t)
+    if track_match and ("track" in t):
+        target_entity = track_match.group(1).strip()
+        is_sat = any(s in t for s in ["satellite", "iss", "starlink", "orbit"]) or target_entity.lower() in ("iss", "starlink")
+        track_type = "satellite" if is_sat else "flight"
+        return {"action": "gev_track", "target": f"{target_entity} ||| {track_type}"}
+
     return None  # Everything else goes to the LLM for conversational routing
 
 
 # -- Action Handlers -------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Intent router wiring (Phase 3.2) — tier 0 = regex, tier 2 = cloud brain
+
+async def _intent_cloud(system: str, user: str) -> str:
+    resp = await brain.generate(
+        messages=[{"role": "user", "content": user}],
+        system=system, model=brain.soul_brain, max_tokens=120)
+    return resp.choices[0].message.content or ""
+
+
+intent_router.configure(tier0=detect_action_fast, cloud=_intent_cloud)
+
+
+def _intent_confirm_phrase(decision) -> str:
+    verb = decision.intent.replace("_", " ").strip()
+    target = (decision.target or "").replace("|", " at ").strip()
+    phrase = f"{verb} {target}".strip()
+    return f"{phrase[0].upper() + phrase[1:]}, sir. Confirm?"
+
 
 async def handle_open_terminal() -> str:
     engine = select_default_engine()
@@ -2253,14 +3225,14 @@ async def handle_show_recent() -> str:
 # Background lookup system — spawns slow tasks, reports back via voice
 # ---------------------------------------------------------------------------
 
-# Track active lookups so JARVIS can report status
+# Track active lookups so FixO can report status
 _active_lookups: dict[str, dict] = {}  # id -> {"type": str, "status": str, "started": float}
 
 
 async def _lookup_and_report(lookup_type: str, lookup_fn, ws, history: list[dict] = None, voice_state: dict = None):
     """Run a slow lookup, then speak the result back.
 
-    JARVIS stays conversational — this runs completely off the main path.
+    FixO stays conversational — this runs completely off the main path.
     """
     lookup_start_time = time.time()
     lookup_id = str(uuid.uuid4())[:8]
@@ -2286,21 +3258,21 @@ async def _lookup_and_report(lookup_type: str, lookup_fn, ws, history: list[dict
             log.info(f"Skipping lookup audio for {lookup_type} — user spoke during lookup")
             # Result is still stored in history below
         else:
-            tts = strip_markdown_for_tts(result_text)
-            audio = await synthesize_speech(tts)
+            tts_clean_text = strip_markdown_for_tts(result_text)
+            audio = await synthesize_speech(tts_clean_text)
             try:
                 await ws.send_json({"type": "status", "state": "speaking"})
                 if audio:
-                    await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": tts})
+                    await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": tts_clean_text})
                 else:
-                    await ws.send_json({"type": "text", "text": tts})
+                    await ws.send_json({"type": "text", "text": tts_clean_text})
                 await ws.send_json({"type": "status", "state": "idle"})
             except Exception:
                 pass
 
         log.info(f"Lookup {lookup_type} complete: {result_text[:80]}")
 
-        # Store lookup result in conversation history so JARVIS remembers it
+        # Store lookup result in conversation history so FixO remembers it
         if history is not None:
             history.append({"role": "assistant", "content": f"[{lookup_type} check]: {result_text}"})
 
@@ -2337,6 +3309,8 @@ async def _do_mail_lookup() -> str:
     """Slow mail fetch — runs in thread."""
     unread_info = await get_unread_count()
     if isinstance(unread_info, dict):
+        if not unread_info.get("ok", True):
+            return "Couldn't reach Mail at the moment, sir."
         _ctx_cache["mail"] = format_unread_summary(unread_info)
         if unread_info["total"] == 0:
             return "Inbox is clear, sir. No unread messages."
@@ -2351,6 +3325,18 @@ async def _do_mail_lookup() -> str:
             return f"{summary} Most recent: {details}."
         return summary
     return "Couldn't reach Mail at the moment, sir."
+
+
+async def _do_recent_mail_lookup(count: int = 5) -> str:
+    """Fetch recent messages from inbox (read and unread)."""
+    msgs = await get_recent_messages(count=count)
+    if not msgs:
+        return "Couldn't fetch recent messages from Mail at the moment, sir."
+    details = ". ".join(
+        f"{_short_sender(m['sender'])} regarding {m['subject']}"
+        for m in msgs[:min(3, len(msgs))]
+    )
+    return f"Here are your latest emails, sir: {details}."
 
 
 async def _do_screen_lookup() -> str:
@@ -2432,6 +3418,10 @@ def resolve_research_topic(raw_target: str) -> str:
     cleaned_target = re.sub(r'^(about|on|for|into)\s+', '', cleaned_target, flags=re.I).strip()
     cleaned_target = re.sub(r'\s*(?:and\s+)?(?:give|show|send)\s+me\s+(?:all\s+)?(?:the\s+)?results\s+(?:in|to)\s+(?:the\s+)?(?:chat|browser|screen)?.*$', '', cleaned_target, flags=re.I).strip()
 
+    # Identity pronoun resolution
+    if cleaned_target.lower() in ("my name", "me", "myself", "who i am"):
+        cleaned_target = USER_NAME
+
     pronoun_phrases = ("that", "this", "it", "that information", "that topic", "the same", "the same thing", "that thing", "that and give me that information")
     if not cleaned_target or cleaned_target.lower() in pronoun_phrases or cleaned_target.lower().startswith("that and ") or len(cleaned_target) <= 4:
         for msg in _chat_history:
@@ -2458,9 +3448,8 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
     }
 
     try:
-        # Dedicated Thinking & Research Model: Qwen 2.5 / Qwen Think or Gemini
-        if USE_LOCAL_BRAIN or brain.fast_brain.startswith("ollama/"):
-            research_model = "ollama/jarvis-qwen-think"
+        if not ANALYTICAL_MODEL.startswith("ollama/") or ALLOW_LOCAL_FALLBACK:
+            research_model = ANALYTICAL_MODEL
         else:
             research_model = brain.eyes_brain if (GEMINI_API_KEY and not brain.eyes_brain.startswith("ollama/")) else DEFAULT_CHAT_MODEL
 
@@ -2474,7 +3463,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
                     "type": "chat_event",
                     "message": {
                         "id": f"msg_{int(time.time() * 1000)}",
-                        "role": "jarvis",
+                        "role": "fixo",
                         "text": f"🔬 **Deep Research & Thinking**: Investigating *{cleaned_target}* using {research_model.replace('ollama/', '')}...",
                         "timestamp": datetime.now().strftime("%H:%M:%S"),
                         "model": research_model.replace("ollama/", ""),
@@ -2497,7 +3486,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
             log.warning(f"Live web search pre-fetch failed: {e}")
 
         system_prompt = (
-            f"You are JARVIS, an elite AI assistant researching for {USER_NAME}. "
+            f"You are FixO, an elite AI assistant researching for {USER_NAME}. "
             "Conduct a comprehensive, structured, and deeply analytical investigation on the requested topic. "
             "Include clear headings (# Title, ## Executive Summary, ## Key Insights, ## Detailed Analysis, ## Actionable Recommendations). "
             "Use clean Markdown with bullet points, bold key concepts, and cite specific real-world model names, companies, benchmarks, and dates."
@@ -2546,7 +3535,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JARVIS Intelligence Report: {_html.escape(cleaned_target[:60])}</title>
+<title>FixO Intelligence Report: {_html.escape(cleaned_target[:60])}</title>
 <style>
   :root {{
     --bg: #07090e;
@@ -2601,7 +3590,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
 </head>
 <body>
   <div class="header">
-    <div class="badge">JARVIS Intelligence System</div>
+    <div class="badge">FixO Intelligence System</div>
     <h1>{_html.escape(cleaned_target)}</h1>
   </div>
   <div class="content">
@@ -2614,7 +3603,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
 </body>
 </html>"""
 
-        results_file = Path.home() / "Desktop" / "jarvis_research.html"
+        results_file = Path.home() / "Desktop" / "fixo_research.html"
         results_file.write_text(html_content)
 
         # Detect browser preference
@@ -2632,7 +3621,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
             pass
 
         # Post full research findings into Chat History & Chat Panel
-        chat_msg = record_chat("jarvis", research_text, action={"action": "research", "target": cleaned_target}, model=research_model.replace("ollama/", ""))
+        chat_msg = record_chat("fixo", research_text, action={"action": "research", "target": cleaned_target}, model=research_model.replace("ollama/", ""))
         record_activity("model", f"Deep Research: {cleaned_target}", details=f"Generated using {research_model}")
         if ws:
             try:
@@ -2644,7 +3633,7 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
         summary = await brain.generate(
             model=brain.fast_brain,
             max_tokens=80,
-            system="You are JARVIS. Summarize this research in ONE concise sentence for voice output. British butler tone, dry wit, economy of language.",
+            system="You are FixO. Summarize this research in ONE concise sentence for voice output. British butler tone, dry wit, economy of language.",
             messages=[{"role": "user", "content": research_text[:2000]}],
         )
         summary_text = summary.choices[0].message.content.strip().strip('"\'')
@@ -2665,13 +3654,13 @@ async def _research_and_report(text: str, cleaned_target: str, ws: WebSocket | N
         user_last_spoke = voice_state.get("last_user_time", 0.0) if voice_state else 0.0
         if ws:
             try:
-                tts = strip_markdown_for_tts(final_msg)
-                audio = await synthesize_speech(tts)
+                tts_clean_text = strip_markdown_for_tts(final_msg)
+                audio = await synthesize_speech(tts_clean_text)
                 await ws.send_json({"type": "status", "state": "speaking"})
                 if audio:
-                    await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": tts})
+                    await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": tts_clean_text})
                 else:
-                    await ws.send_json({"type": "text", "text": tts})
+                    await ws.send_json({"type": "text", "text": tts_clean_text})
                 await ws.send_json({"type": "status", "state": "idle"})
             except Exception as e:
                 log.warning(f"Failed sending research completion audio: {e}")
@@ -2710,13 +3699,13 @@ async def handle_research(text: str, target: str, ws: WebSocket | None = None) -
 
     # Direct synchronous fallback when called without WebSocket
     try:
-        if USE_LOCAL_BRAIN or brain.fast_brain.startswith("ollama/"):
-            research_model = "ollama/jarvis-qwen-think"
+        if not ANALYTICAL_MODEL.startswith("ollama/") or ALLOW_LOCAL_FALLBACK:
+            research_model = ANALYTICAL_MODEL
         else:
             research_model = brain.eyes_brain if (GEMINI_API_KEY and not brain.eyes_brain.startswith("ollama/")) else DEFAULT_CHAT_MODEL
 
         system_prompt = (
-            f"You are JARVIS, an elite AI assistant researching for {USER_NAME}. "
+            f"You are FixO, an elite AI assistant researching for {USER_NAME}. "
             "Conduct a comprehensive, structured, and deeply analytical investigation on the requested topic. "
             "Include clear headings (# Title, ## Executive Summary, ## Key Insights, ## Detailed Analysis, ## Actionable Recommendations). "
             "Use clean Markdown with bullet points, bold key concepts, and cite relevant facts and sources."
@@ -2735,7 +3724,7 @@ async def handle_research(text: str, target: str, ws: WebSocket | None = None) -
         summary = await brain.generate(
             model=brain.fast_brain,
             max_tokens=80,
-            system="You are JARVIS. Summarize this research in ONE concise sentence for voice output. British butler tone, dry wit, economy of language.",
+            system="You are FixO. Summarize this research in ONE concise sentence for voice output. British butler tone, dry wit, economy of language.",
             messages=[{"role": "user", "content": research_text[:2000]}],
         )
         summary_text = summary.choices[0].message.content.strip().strip('"\'')
@@ -2758,7 +3747,7 @@ async def handle_show_research(ws: WebSocket | None = None) -> str:
     except Exception:
         pass
     if ws and _last_research_record.get("full_text"):
-        chat_msg = record_chat("jarvis", _last_research_record["full_text"])
+        chat_msg = record_chat("fixo", _last_research_record["full_text"])
         try:
             await ws.send_json({"type": "chat_event", "message": chat_msg})
         except Exception:
@@ -2795,6 +3784,135 @@ Write an updated summary in 2-4 sentences capturing the key topics, decisions, a
         return old_summary  # Keep old summary on failure
 
 
+# -- Skills & Multi-Agent Plan Endpoints ---------------------------------
+
+class SkillIngestRequest(BaseModel):
+    source: str
+    skill_name: Optional[str] = None
+
+
+class SkillActionRequest(BaseModel):
+    notes: Optional[str] = ""
+
+
+class SkillRejectRequest(BaseModel):
+    reason: Optional[str] = ""
+
+
+class PlanCreateRequest(BaseModel):
+    goal: str
+
+
+class PlanCancelRequest(BaseModel):
+    reason: Optional[str] = "Cancelled by user"
+
+
+@app.get("/api/skills")
+async def list_skills_endpoint(status: Optional[str] = None):
+    from dispatch_registry import DispatchRegistry
+    reg = DispatchRegistry()
+    skills = reg.list_skills(status=status)
+    return {"skills": skills}
+
+
+@app.post("/api/skills/ingest")
+async def ingest_skill_endpoint(req: SkillIngestRequest):
+    try:
+        from skills_ingest import fetch_skill, register_staged_skill
+        staged_path = await fetch_skill(req.source, req.skill_name)
+        skill_id, manifest, audit = register_staged_skill(staged_path)
+        return {
+            "success": True,
+            "skill_id": skill_id,
+            "manifest": manifest.to_dict(),
+            "audit": audit.to_dict(),
+        }
+    except Exception as e:
+        log.error(f"Skill ingestion failed: {e}")
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/skills/{skill_id}/approve")
+async def approve_skill_endpoint(skill_id: int, req: SkillActionRequest = SkillActionRequest()):
+    try:
+        from skills_ingest import approve_skill
+        res = approve_skill(skill_id, reviewer_notes=req.notes or "")
+        return {"success": True, "skill": res}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/skills/{skill_id}/reject")
+async def reject_skill_endpoint(skill_id: int, req: SkillRejectRequest = SkillRejectRequest()):
+    try:
+        from skills_ingest import reject_skill
+        res = reject_skill(skill_id, reason=req.reason or "")
+        return {"success": True, "skill": res}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/plans")
+async def list_plans_endpoint(limit: int = 20):
+    from dispatch_registry import DispatchRegistry
+    reg = DispatchRegistry()
+    return {"plans": reg.list_plans(limit=limit)}
+
+
+@app.get("/api/plans/{plan_id}")
+async def get_plan_endpoint(plan_id: int):
+    from dispatch_registry import DispatchRegistry
+    reg = DispatchRegistry()
+    plan = reg.get_plan(plan_id)
+    if not plan:
+        return {"error": "Plan not found"}
+    tasks = reg.get_tasks_for_plan(plan_id)
+    return {"plan": plan, "tasks": tasks}
+
+
+@app.post("/api/plans/create")
+async def create_plan_endpoint(req: PlanCreateRequest):
+    try:
+        from planner import decompose_goal
+        from dispatch_registry import DispatchRegistry
+        plan_schema, model_used, plan_id = await decompose_goal(req.goal)
+        reg = DispatchRegistry()
+        plan_record = reg.get_plan(plan_id) if plan_id else None
+        tasks = reg.get_tasks_for_plan(plan_id) if plan_id else []
+        return {
+            "success": True,
+            "plan_id": plan_id,
+            "planner_model": model_used,
+            "status": plan_schema.status,
+            "missing_info": plan_schema.missing_info,
+            "plan": plan_record,
+            "tasks": tasks,
+        }
+    except Exception as e:
+        log.error(f"Plan creation error: {e}")
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/plans/{plan_id}/start")
+async def start_plan_endpoint(plan_id: int):
+    try:
+        from orchestrator import orchestrator
+        res = orchestrator.start_plan(plan_id)
+        return {"success": bool(res), "plan": res}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/plans/{plan_id}/cancel")
+async def cancel_plan_endpoint(plan_id: int, req: PlanCancelRequest = PlanCancelRequest()):
+    try:
+        from orchestrator import orchestrator
+        res = orchestrator.cancel_plan(plan_id, reason=req.reason or "Cancelled by user")
+        return {"success": bool(res), "plan": res}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 # -- WebSocket Voice Handler -----------------------------------------------
 
 @app.websocket("/ws/voice")
@@ -2804,8 +3922,12 @@ async def voice_handler(ws: WebSocket):
 
     Client -> Server:
         {"type": "transcript", "text": "...", "isFinal": true}
+        {"type": "fix_self"} | {"type": "sleep"} | {"type": "wake"}
+        binary frames: raw PCM s16le 16 kHz mono (native STT mode only)
 
     Server -> Client:
+        {"type": "stt_mode", "mode": "native"|"webspeech", "locale"/"reason": "..."}
+        {"type": "stt_partial", "text": "..."}
         {"type": "audio", "data": "<base64 mp3>", "text": "spoken text"}
         {"type": "status", "state": "thinking"|"speaking"|"idle"|"working"}
         {"type": "task_spawned", "task_id": "...", "prompt": "..."}
@@ -2813,7 +3935,14 @@ async def voice_handler(ws: WebSocket):
     """
     await ws.accept()
     task_manager.register_websocket(ws)
+    ambient.gate["connected"] = True
     history: list[dict] = []
+    # Seed history from active session messages so reconnects don't cause conversational amnesia
+    for m in _chat_history[-20:]:
+        role = "assistant" if m.get("role") in ("assistant", "fixo") else "user"
+        content = m.get("text", "")
+        if content:
+            history.append({"role": role, "content": content})
     work_session = WorkSession()
     planner = TaskPlanner()
     
@@ -2828,13 +3957,47 @@ async def voice_handler(ws: WebSocket):
     voice_state = {"last_user_time": 0.0}
 
     # Self-awareness — track last spoken response to avoid repetition
-    last_jarvis_response = ""
+    last_fixo_response = ""
 
     # Three-tier conversation memory
     session_buffer: list[dict] = []  # ALL messages, never truncated
     session_summary: str = ""  # Rolling summary of older conversation
     summary_update_pending: bool = False
     messages_since_last_summary: int = 0
+
+    # Multiplexed receive: JSON control (text) + raw PCM (binary) on one socket
+    incoming: asyncio.Queue = asyncio.Queue()
+    reader_task: asyncio.Task | None = None
+    ear_daemon: stt.EarDaemon | None = None
+    ear_pump_task: asyncio.Task | None = None
+    native_asleep = False  # Phase 1.3: server-side sleep gate for native STT
+    wake_detector: stt.WakeWordDetector | None = None  # Phase 4.0: parallel fast path
+    wake_pending = {"at": 0.0}  # Phase 4.0: provisional wake awaiting utterance_end
+    # GAP A: preroll ring buffer (~3s of 40ms frames) + gate state for STT
+    # power-gating while asleep. Armed = detector fired, capturing this utterance.
+    wake_gate = {"armed": False, "until": 0.0}
+    wake_preroll: deque = deque(maxlen=75)
+
+    def _reset_wake_gate():
+        wake_gate["armed"] = False
+        wake_gate["until"] = 0.0
+        wake_preroll.clear()
+    vad_detector: stt.SileroVad | None = None  # Phase 4.3d: optional barge-in pre-gate
+    confirm_state = {"pending": None}  # Phase 1.4: low-confidence confirmation
+    playback = {"active": False, "since": 0.0}  # Phase 1.5: client reports audio playback
+    barge_state = {"first": 0.0}  # Phase 1.5: first suspicious partial during playback
+    salience = intent_router.SalienceTracker()  # Phase 3.3: pronoun resolution
+    pending_intent = {"hold": None}  # Phase 3.2: medium-confidence intent awaiting confirm
+    last_decision_id = {"id": 0}  # Phase 3.4: outcome tracking for the current turn
+
+    async def _speak(text: str):
+        """Speak a short line through the normal TTS path."""
+        await ws.send_json({"type": "status", "state": "speaking"})
+        audio = await synthesize_speech(strip_markdown_for_tts(text))
+        if audio:
+            await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": text})
+        else:
+            await ws.send_json({"type": "text", "text": text})
 
     log.info("Voice WebSocket connected")
 
@@ -2849,10 +4012,11 @@ async def voice_handler(ws: WebSocket):
         else:
             greeting = "Good evening, sir."
 
-        global _last_greeting_time
-        should_greet = (time.time() - _last_greeting_time) > 60
+        global _last_greeting_time, _has_greeted_session
+        should_greet = not _has_greeted_session
 
         if should_greet:
+            _has_greeted_session = True
             _last_greeting_time = time.time()
 
             async def _send_greeting():
@@ -2863,7 +4027,12 @@ async def voice_handler(ws: WebSocket):
                         await ws.send_json({"type": "status", "state": "speaking"})
                         await ws.send_json({"type": "audio", "data": encoded, "text": greeting})
                         history.append({"role": "assistant", "content": greeting})
-                        log.info(f"JARVIS: {greeting}")
+                        greeting_chat_msg = record_chat("fixo", greeting, model=brain.fast_brain)
+                        try:
+                            await ws.send_json({"type": "chat_event", "message": greeting_chat_msg})
+                        except Exception:
+                            pass
+                        log.info(f"FixO: {greeting}")
                         await ws.send_json({"type": "status", "state": "idle"})
                 except Exception as e:
                     log.debug(f"Greeting failed (ignoring): {e}")
@@ -2875,33 +4044,296 @@ async def voice_handler(ws: WebSocket):
         except Exception:
             return  # WebSocket already gone
 
+        # ── WS reader: demux text/bytes into the shared incoming queue ──
+        async def _ws_reader():
+            try:
+                while True:
+                    m = await ws.receive()
+                    if m.get("text") is not None:
+                        await incoming.put(("text", m["text"]))
+                    elif m.get("bytes") is not None:
+                        await incoming.put(("bytes", m["bytes"]))
+            except WebSocketDisconnect:
+                await incoming.put(("close", None))
+            except Exception:
+                await incoming.put(("close", None))
+
+        reader_task = asyncio.create_task(_ws_reader())
+
+        # ── Native STT (fixo_ear / SpeechAnalyzer) — Phase 1.2 ──
+        if USE_NATIVE_STT and stt.ear_supported():
+            try:
+                ear_daemon = stt.EarDaemon(locale=FIXO_EAR_LOCALE)
+                ready_evt = await ear_daemon.start()
+                await ws.send_json({"type": "stt_mode", "mode": "native",
+                                    "locale": ready_evt.get("locale", FIXO_EAR_LOCALE)})
+                record_activity(category="system", title="Native ear online",
+                                details=f"SpeechAnalyzer STT active ({ready_evt.get('locale', FIXO_EAR_LOCALE)})")
+
+                # ── Wake-word fast path (Phase 4.0): parallel openWakeWord
+                # detector on the same PCM; transcript-phrase wake stays fallback
+                try:
+                    if WAKE_ENGINE:
+                        wake_detector = stt.WakeWordDetector()
+                        record_activity(category="system", title="Wake-word engine online",
+                                        details=f"{getattr(wake_detector, 'model_path', '?')} "
+                                                f"(thr={getattr(wake_detector, 'threshold', '?')}, "
+                                                f"db={getattr(wake_detector, 'debounce', '?')})")
+                    else:
+                        wake_detector = None
+                except Exception as e:
+                    log.warning(f"Wake-word engine unavailable, transcript wake only: {e}")
+                    wake_detector = None
+
+                # Phase 4.3d: optional VAD pre-gate for faster barge-in arming
+                if FIXO_VAD_GATE:
+                    try:
+                        vad_detector = stt.SileroVad()
+                        record_activity(category="system", title="VAD gate online",
+                                        details="Silero VAD barge-in pre-gate active")
+                    except Exception as e:
+                        log.warning(f"VAD gate unavailable: {e}")
+                        vad_detector = None
+
+                async def _ear_pump():
+                    nonlocal native_asleep
+                    async for evt in ear_daemon.events():
+                        etype = evt.get("type")
+                        try:
+                            if etype == "partial":
+                                if native_asleep:
+                                    continue
+                                # Barge-in: sustained user speech while FixO talks (Phase 1.5)
+                                if playback["active"]:
+                                    now = time.time()
+                                    if now - playback["since"] < BARGE_GRACE_S:
+                                        continue  # AEC settle window after playback start
+                                    if barge_state["first"] == 0.0:
+                                        barge_state["first"] = now
+                                        continue
+                                    if now - barge_state["first"] >= BARGE_SUSTAIN_S:
+                                        playback["active"] = False
+                                        barge_state["first"] = 0.0
+                                        log.info("Barge-in: user interrupted playback")
+                                        record_activity(category="voice", title="Barge-in",
+                                                        details="User interrupted while speaking",
+                                                        status="info")
+                                        try:
+                                            await ws.send_json({"type": "barge_in"})
+                                        except Exception:
+                                            pass
+                                    continue
+                                await ws.send_json({"type": "stt_partial", "text": evt.get("text", "")})
+                            elif etype == "utterance_end":
+                                text = (evt.get("text") or "").strip()
+                                if not text:
+                                    continue
+                                if native_asleep:
+                                    # Dormant: only a wake phrase revives him.
+                                    # Phase 4.0: a fresh wake-engine hit upgrades this
+                                    # to a full wake AND routes any trailing command
+                                    # ("hey fixo, open terminal") in one breath.
+                                    if matches_wake_phrase(text):
+                                        native_asleep = False
+                                        fast = (time.time() - wake_pending["at"]
+                                                < WAKE_PROVISIONAL_S)
+                                        wake_pending["at"] = 0.0
+                                        log.info(f"Wake phrase heard: {text!r} (fast={fast})")
+                                        record_activity(
+                                            category="voice",
+                                            title="Wake word (native)" if not fast else "Wake word (fast)",
+                                            details=text[:80])
+                                        wake_src = json.dumps({
+                                            "type": "wake",
+                                            "source": "voice_fast" if fast else "voice_native"})
+                                        await incoming.put(("text", wake_src))
+                                        remainder = strip_wake_phrase(text)
+                                        if remainder:
+                                            tmsg = native_transcript_message(
+                                                {**evt, "text": remainder})
+                                            if tmsg:
+                                                await incoming.put(("text", json.dumps(tmsg)))
+                                        _reset_wake_gate()  # GAP A: woke -> STT live
+                                    # no match: stay armed so the capture window keeps
+                                    # feeding STT (a flushed non-wake segment shouldn't
+                                    # cut off the wake word); expiry returns to cold.
+                                    continue
+
+                                # ── Pending confirmation? (Phase 1.4) ──
+                                # Resolution happens in the main loop so typed and
+                                # Web Speech transcripts can answer prompts too.
+
+                                if matches_sleep_command(text):
+                                    native_asleep = True
+                                    _reset_wake_gate()  # GAP A: start cold gating
+                                    log.info(f"Sleep command heard: {text!r}")
+                                    record_activity(category="voice", title="Sleep command (native)",
+                                                    details=text[:80])
+                                    await incoming.put(("text", json.dumps({"type": "sleep"})))
+                                    continue
+
+                                # ── Accuracy pipeline (Phase 1.4) ──
+                                if playback["active"]:
+                                    # A completed utterance during playback is a hard interrupt
+                                    playback["active"] = False
+                                    barge_state["first"] = 0.0
+                                    try:
+                                        await ws.send_json({"type": "barge_in"})
+                                    except Exception:
+                                        pass
+                                words = evt.get("words") or []
+                                rescored = stt_accuracy.rescore_utterance(words)
+                                text = (rescored["text"] or text).strip()
+                                for fix in rescored["fixes"]:
+                                    record_activity(category="voice", title=f"STT bias: {fix['from']} → {fix['to']}",
+                                                    details=f"ratio {fix['ratio']}", status="info")
+                                text = stt_accuracy.apply_corrections(text)
+                                confirm_state["last_raw"] = text
+
+                                decision = "act"
+                                if STT_CONFIDENCE_GATE:
+                                    decision = stt_accuracy.confidence_gate_decision(words)
+                                if decision == "pardon":
+                                    confirm_state["pending"] = None
+                                    await _speak("I beg your pardon, sir?")
+                                    continue
+                                if decision == "confirm":
+                                    confirm_state["pending"] = {
+                                        "type": "transcript", "text": text,
+                                        "isFinal": True, "native": True,
+                                        "raw_text": evt.get("text", ""),
+                                    }
+                                    await _speak(f"Did you say: {text}?")
+                                    continue
+
+                                tmsg = native_transcript_message({**evt, "text": text})
+                                if tmsg:
+                                    await incoming.put(("text", json.dumps(tmsg)))
+                        except Exception as e:
+                            log.debug(f"ear pump drop: {e}")
+
+                ear_pump_task = asyncio.create_task(_ear_pump())
+            except Exception as e:
+                log.warning(f"Native STT unavailable, falling back to Web Speech: {e}")
+                record_activity(category="system", title="Native ear unavailable",
+                                details=str(e)[:200], status="warning")
+                if ear_daemon:
+                    try:
+                        await ear_daemon.stop()
+                    except Exception:
+                        pass
+                ear_daemon = None
+                try:
+                    await ws.send_json({"type": "stt_mode", "mode": "webspeech", "reason": str(e)[:160]})
+                except Exception:
+                    pass
+        else:
+            try:
+                await ws.send_json({"type": "stt_mode", "mode": "webspeech"})
+            except Exception:
+                return
+
         while True:
-            raw = await ws.receive_text()
+            kind, payload = await incoming.get()
+            if kind == "close":
+                break
+            if kind == "bytes":
+                # GAP A: while asleep with gating on, STT stays cold — PCM is
+                # buffered in a preroll ring and only the wake detector runs.
+                # A detector hit flushes the preroll into STT so the wake
+                # utterance (and any trailing command) is captured.
+                gating = (WAKE_ENGINE and FIXO_WAKE_GATE_STT and native_asleep
+                          and wake_detector is not None)
+                feed_stt = True
+                if gating and not wake_gate["armed"]:
+                    wake_preroll.append(payload)
+                    try:
+                        if wake_detector.feed(payload):
+                            wake_pending["at"] = time.time()
+                            wake_gate["armed"] = True
+                            wake_gate["until"] = time.time() + WAKE_CAPTURE_S
+                            for buf in wake_preroll:
+                                if ear_daemon and ear_daemon.state == "running":
+                                    await ear_daemon.feed(buf)
+                            wake_preroll.clear()
+                            log.info("Wake detector armed STT (preroll flushed)")
+                    except Exception as e:
+                        log.debug(f"wake detector drop: {e}")
+                    feed_stt = False  # current frame already buffered/flushed
+                elif gating and wake_gate["armed"]:
+                    # Capture window: keep STT live so the full wake utterance
+                    # is transcribed even if a flushed non-wake segment arrives
+                    # first. Expire -> cold again.
+                    if time.time() > wake_gate["until"]:
+                        _reset_wake_gate()
+                        wake_preroll.append(payload)
+                        feed_stt = False
+                    else:
+                        feed_stt = True
+                else:
+                    # Not gating: advisory detector only (pre-GAP-A behaviour)
+                    if wake_detector is not None and native_asleep and not gating:
+                        try:
+                            if wake_detector.feed(payload):
+                                wake_pending["at"] = time.time()
+                                log.info("Wake-word engine hit (provisional, awaiting utterance)")
+                        except Exception as e:
+                            log.debug(f"wake detector drop: {e}")
+                if feed_stt and ear_daemon and ear_daemon.state == "running":
+                    await ear_daemon.feed(payload)
+                # Phase 4.3d: VAD pre-gate arms barge-in from raw-audio speech
+                # onset (~96 ms) instead of waiting for the first STT partial.
+                if vad_detector is not None and playback["active"] and not native_asleep:
+                    try:
+                        now = time.time()
+                        if now - playback["since"] >= BARGE_GRACE_S and vad_detector.feed(payload):
+                            if barge_state["first"] == 0.0:
+                                barge_state["first"] = now
+                    except Exception as e:
+                        log.debug(f"vad gate drop: {e}")
+                continue
+            raw = payload
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 continue
 
-            # ── Fix-self: activate work mode in JARVIS repo ──
+            # ── Fix-self: activate work mode in FixO repo ──
             if msg.get("type") == "fix_self":
-                jarvis_dir = str(Path(__file__).parent)
-                await work_session.start(jarvis_dir)
+                fixo_dir = str(Path(__file__).parent)
+                await work_session.start(fixo_dir)
                 response_text = "Work mode active in my own repo, sir. Tell me what needs fixing."
-                tts = strip_markdown_for_tts(response_text)
+                tts_clean_text = strip_markdown_for_tts(response_text)
                 await ws.send_json({"type": "status", "state": "speaking"})
-                audio = await synthesize_speech(tts)
+                audio = await synthesize_speech(tts_clean_text)
                 if audio:
                     await ws.send_json({"type": "audio", "data": audio, "text": response_text})
                 else:
                     await ws.send_json({"type": "text", "text": response_text})
                 continue
 
+            # ── Playback state reports (Phase 1.5: barge-in support) ──
+            if msg.get("type") == "playback_state":
+                playback["active"] = bool(msg.get("playing"))
+                playback["since"] = time.time() if playback["active"] else 0.0
+                barge_state["first"] = 0.0
+                ambient.gate["playing"] = playback["active"]
+                if not playback["active"]:
+                    try:
+                        asyncio.create_task(tts.unduck_spotify())  # Phase 2.3
+                    except Exception as e:
+                        log.debug(f"unduck_spotify error: {e}")
+                continue
+
             # ── Sleep / Mute mode trigger ──
             if msg.get("type") == "sleep":
+                native_asleep = True
+                _reset_wake_gate()  # GAP A: start cold gating
+                ambient.gate["sleeping"] = True
                 log.info("Sleep signal received — entering dormant state")
                 response_text = "Standing by, sir."
-                tts = strip_markdown_for_tts(response_text)
-                audio = await synthesize_speech(tts)
+                tts_clean_text = strip_markdown_for_tts(response_text)
+                audio = await synthesize_speech(tts_clean_text)
                 if audio:
                     await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": response_text})
                 else:
@@ -2910,12 +4342,15 @@ async def voice_handler(ws: WebSocket):
 
             # ── Wake mode trigger (via wake word or triple clap) ──
             if msg.get("type") == "wake":
+                native_asleep = False
+                _reset_wake_gate()  # GAP A: STT runs live while awake
+                ambient.gate["sleeping"] = False
                 wake_src = msg.get("source", "voice")
                 log.info(f"Wake signal received ({wake_src}) — resuming active listening")
                 response_text = "I'm listening, sir."
-                tts = strip_markdown_for_tts(response_text)
+                tts_clean_text = strip_markdown_for_tts(response_text)
                 await ws.send_json({"type": "status", "state": "speaking"})
-                audio = await synthesize_speech(tts)
+                audio = await synthesize_speech(tts_clean_text)
                 if audio:
                     await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": response_text})
                 else:
@@ -2925,6 +4360,46 @@ async def voice_handler(ws: WebSocket):
 
             if msg.get("type") != "transcript" or not msg.get("isFinal"):
                 continue
+
+            # ── Pending low-confidence confirmation (Phase 1.4) ──
+            # One place for native, typed, and Web Speech answers alike.
+            if confirm_state["pending"] is not None:
+                verdict, override = stt_accuracy.parse_confirmation(msg.get("text", ""))
+                pend = confirm_state["pending"]
+                confirm_state["pending"] = None
+                if verdict == "yes":
+                    msg = pend
+                elif verdict == "no":
+                    await _speak("Very well — discarded, sir.")
+                    continue
+                elif verdict == "correct":
+                    new_text = stt_accuracy.apply_corrections(override)
+                    pair = stt_accuracy.extract_token_correction(
+                        pend.get("raw_text") or pend.get("text", ""), new_text)
+                    if pair:
+                        stt_accuracy.record_correction(pair[0], pair[1])
+                    msg = {"type": "transcript", "text": new_text, "isFinal": True, "native": True}
+                # verdict == "none": not an answer — fall through, process normally
+
+            # ── Pending intent confirmation (Phase 3.2) ──
+            confirmed_action = None
+            if pending_intent["hold"] is not None:
+                verdict, override = stt_accuracy.parse_confirmation(msg.get("text", ""))
+                pend = pending_intent["hold"]
+                pending_intent["hold"] = None
+                if verdict == "yes":
+                    confirmed_action = pend["action"]
+                    intent_router.add_example(pend["utterance"], pend["decision"], source="confirmed")
+                    intent_router.update_outcome(pend["id"], "executed_ok")
+                    msg = {"type": "transcript", "text": pend["utterance"], "isFinal": True}
+                elif verdict == "correct" and override:
+                    intent_router.update_outcome(pend["id"], "corrected")
+                    msg = {"type": "transcript", "text": override, "isFinal": True}
+                elif verdict == "no":
+                    intent_router.update_outcome(pend["id"], "rejected")
+                    await _speak("Very well — discarded, sir.")
+                    continue
+                # verdict == "none": treat as a fresh utterance
 
             user_text = apply_speech_corrections(msg.get("text", "").strip())
             if not user_text:
@@ -2949,6 +4424,7 @@ async def voice_handler(ws: WebSocket):
                 pass
 
             await ws.send_json({"type": "status", "state": "thinking"})
+            stream_audio_count = 0  # Phase 2.2: sentences already spoken via stream
 
             # Lazy project scan on first message
             global cached_projects
@@ -2982,7 +4458,7 @@ async def voice_handler(ws: WebSocket):
                         name = _generate_project_name(prompt)
                         path = str(Path.home() / "Desktop" / name)
                         os.makedirs(path, exist_ok=True)
-                        Path(path, ".jarvis_task.md").write_text(build_task_brief(prompt))
+                        Path(path, ".fixo_task.md").write_text(build_task_brief(prompt))
                         did = dispatch_registry.register(name, path, prompt[:200])
                         asyncio.create_task(_execute_prompt_project(name, prompt, work_session, ws, dispatch_id=did, history=history, voice_state=voice_state))
                         planner.reset()
@@ -2995,7 +4471,7 @@ async def voice_handler(ws: WebSocket):
                             name = _generate_project_name(prompt)
                             path = str(Path.home() / "Desktop" / name)
                             os.makedirs(path, exist_ok=True)
-                            Path(path, ".jarvis_task.md").write_text(build_task_brief(prompt))
+                            Path(path, ".fixo_task.md").write_text(build_task_brief(prompt))
                             did = dispatch_registry.register(name, path, prompt[:200])
                             asyncio.create_task(_execute_prompt_project(name, prompt, work_session, ws, dispatch_id=did, history=history, voice_state=voice_state))
                             planner.reset()
@@ -3041,14 +4517,14 @@ async def voice_handler(ws: WebSocket):
                         pending_coding_task = task
                         response_text = "I'm sorry sir, I didn't quite catch that. Would you prefer OpenCode or Ollama?"
 
-                # ── WORK MODE: speech → coding engine → JARVIS voice ──
+                # ── WORK MODE: speech → coding engine → FixO voice ──
                 elif work_session.active:
                     if is_casual_question(user_text):
                         # Quick chat — bypass the coding engine, use the fast brain
                         response_text = await generate_response(
                             user_text, task_manager,
                             cached_projects, history,
-                            last_response=last_jarvis_response,
+                            last_response=last_fixo_response,
                             session_summary=session_summary,
                         )
                     else:
@@ -3088,7 +4564,7 @@ async def voice_handler(ws: WebSocket):
                                     model=DEFAULT_CHAT_MODEL,
                                     max_tokens=100,
                                     system=(
-                                        f"You are JARVIS reporting to the user ({USER_NAME}). Summarize what happened in 1-2 sentences. "
+                                        f"You are FixO reporting to the user ({USER_NAME}). Summarize what happened in 1-2 sentences. "
                                         "Speak in first person — 'I built', 'I found', 'I set up'. "
                                         "You are talking TO THE USER, not to a coding tool. "
                                         "NEVER give instructions like 'go ahead and build' or 'set up the frontend' — those are NOT for the user. "
@@ -3105,7 +4581,32 @@ async def voice_handler(ws: WebSocket):
 
                 # ── CHAT MODE: fast keyword detection + Haiku ──
                 else:
-                    action = detect_action_fast(user_text)
+                    action = confirmed_action or detect_action_fast(user_text)
+
+                    # Intent router (Phase 3.2): structured local classification
+                    # for utterances the regex missed, before falling to chat.
+                    if (not action and INTENT_ROUTER_ENABLED
+                            and confirmed_action is None and not work_session.active):
+                        try:
+                            decision, did = await intent_router.route(user_text, salience)
+                            p = intent_router.policy(decision)
+                            if p == "execute" and decision.action:
+                                action = decision.action
+                                last_decision_id["id"] = did
+                            elif p == "confirm":
+                                pending_intent["hold"] = {
+                                    "action": decision.action, "decision": decision,
+                                    "id": did, "utterance": user_text}
+                                await _speak(_intent_confirm_phrase(decision))
+                                continue
+                            elif p == "clarify":
+                                intent_router.update_outcome(did, "clarified")
+                                await _speak(decision.clarify_question or "I beg your pardon, sir?")
+                                continue
+                            else:  # defer -> LLM chat path handles it (and [ACTION:] tags)
+                                intent_router.update_outcome(did, "deferred")
+                        except Exception as e:
+                            log.debug(f"intent router bypass: {e}")
 
                     if action:
                         if action["action"] == "open_terminal":
@@ -3119,8 +4620,10 @@ async def voice_handler(ws: WebSocket):
                             response_text = "Checking your calendar now, sir."
                             asyncio.create_task(_lookup_and_report("calendar", _do_calendar_lookup, ws, history=history, voice_state=voice_state))
                         elif action["action"] == "check_mail":
-                            response_text = "Checking your inbox now, sir."
-                            asyncio.create_task(_lookup_and_report("mail", _do_mail_lookup, ws, history=history, voice_state=voice_state))
+                            is_recent_query = any(w in user_text.lower() for w in ("recent", "latest", "last"))
+                            response_text = "Checking your recent emails now, sir." if is_recent_query else "Checking your inbox now, sir."
+                            lookup_target = _do_recent_mail_lookup if is_recent_query else _do_mail_lookup
+                            asyncio.create_task(_lookup_and_report("mail", lookup_target, ws, history=history, voice_state=voice_state))
                         elif action["action"] == "check_dispatch":
                             recent = dispatch_registry.get_most_recent()
                             if not recent:
@@ -3137,6 +4640,18 @@ async def voice_handler(ws: WebSocket):
                                     response_text = f"{name} ran into problems, sir."
                                 else:
                                     response_text = f"{name} is {status}, sir."
+                        elif action["action"] == "watch":
+                            # Phase 4.2: "watch X" registers a completion watch
+                            target = (action.get("target") or "").strip()
+                            label = target
+                            if not label:
+                                recent = dispatch_registry.get_most_recent()
+                                label = recent["project_name"] if recent else ""
+                            if not label:
+                                response_text = "Nothing on the bench to watch, sir."
+                            else:
+                                ambient.watch(label, label)
+                                response_text = f"I'll keep an eye on {label}, sir."
                         elif action["action"] == "check_tasks":
                             tasks = get_open_tasks()
                             response_text = format_tasks_for_voice(tasks)
@@ -3174,10 +4689,10 @@ async def voice_handler(ws: WebSocket):
                                         "type": "chat_event",
                                         "message": {
                                             "id": f"msg_{int(time.time() * 1000)}",
-                                            "role": "jarvis",
+                                            "role": "fixo",
                                             "text": md_card,
                                             "timestamp": datetime.now().strftime("%H:%M:%S"),
-                                            "model": "jarvis/flights",
+                                            "model": "fixo/flights",
                                         }
                                     })
                                 except Exception:
@@ -3251,21 +4766,145 @@ async def voice_handler(ws: WebSocket):
                             from actions import open_local_folder
                             res = await open_local_folder(action.get("target", ""))
                             response_text = res.get("confirmation", "Opening folder in Finder, sir.")
+                        elif action["action"] == "gev_view":
+                            mode = action.get("target", "globe")
+                            response_text = "Returning tactical display to core display, sir." if mode == "core" else f"Switching tactical display to {mode} view, sir."
+                            try:
+                                await ws.send_json({"type": "gev_action", "action": "view", "mode": mode})
+                            except Exception:
+                                pass
+                        elif action["action"] == "gev_fly":
+                            loc = action.get("target", "San Francisco")
+                            response_text = f"Navigating planetary optics to {loc}, sir."
+                            try:
+                                await ws.send_json({"type": "gev_action", "action": "fly", "target": loc})
+                            except Exception:
+                                pass
+                        elif action["action"] == "gev_track":
+                            target = action.get("target", "")
+                            t_id = target
+                            t_type = "flight"
+                            if "|||" in target:
+                                t_id, _, t_type = target.partition("|||")
+                                t_id = t_id.strip()
+                                t_type = t_type.strip()
+                            response_text = f"Target lock initiated on {t_id}, sir."
+                            try:
+                                await ws.send_json({"type": "gev_action", "action": "track", "target": t_id, "track_type": t_type})
+                            except Exception:
+                                pass
+                        elif action["action"] == "gev_sensor":
+                            mode = action.get("target", "flir")
+                            response_text = f"Switching sensor optics to {mode} mode, sir."
+                            try:
+                                await ws.send_json({"type": "gev_action", "action": "sensor", "mode": mode})
+                            except Exception:
+                                pass
+                        elif action["action"] == "gev_reset":
+                            response_text = "Resetting viewport to global orbital perspective, sir."
+                            try:
+                                await ws.send_json({"type": "gev_action", "action": "reset"})
+                            except Exception:
+                                pass
+                        elif action["action"] == "gev_layer":
+                            target = action.get("target", "")
+                            layer = target
+                            enabled = True
+                            if "|||" in target:
+                                layer, _, st = target.partition("|||")
+                                layer = layer.strip()
+                                enabled = st.strip().lower() not in ("off", "disable", "false", "0")
+                            response_text = f"Planetary layer {layer} updated, sir."
+                            try:
+                                await ws.send_json({"type": "gev_action", "action": "layer", "layer": layer, "enabled": enabled})
+                            except Exception:
+                                pass
                         else:
                             response_text = "Understood, sir."
                     else:
                         if not brain.is_ready():
                             response_text = "My brain keys are not configured yet, sir."
                         else:
-                            response_text = await generate_response(
-                                user_text, task_manager,
-                                cached_projects, history,
-                                last_response=last_jarvis_response,
-                                session_summary=session_summary,
-                            )
+                            # ── Streaming chat: sentences speak as they form (Phase 2.2) ──
+                            stream_state = {"completed": False, "audio_sent": 0}
+                            sent_q: asyncio.Queue = asyncio.Queue()
 
-                            # Check for action tags embedded in LLM response
-                            clean_response, embedded_action = extract_action(response_text)
+                            async def _synthesize_worker():
+                                """Pipeline: synthesize sentences as they arrive, in order."""
+                                seq = 0
+                                while True:
+                                    text = await sent_q.get()
+                                    if text is None:
+                                        return
+                                    try:
+                                        # Never speak action tags
+                                        spoken = re.sub(r"\[ACTION:[^\]]*\]", "", text).strip()
+                                        if not spoken:
+                                            continue
+                                        audio = await synthesize_speech(strip_markdown_for_tts(spoken))
+                                        if audio:
+                                            if seq == 0:
+                                                try:
+                                                    await ws.send_json({"type": "status", "state": "speaking"})
+                                                except Exception:
+                                                    pass
+                                                # Phase 4.1: first-audio latency (transcript -> speech)
+                                                try:
+                                                    first_ms = (time.time() - start_turn_time) * 1000
+                                                    record_activity(
+                                                        category="voice", title="First audio",
+                                                        details=f"{first_ms:.0f}ms to first chunk "
+                                                                f"({len(spoken)} chars)",
+                                                        latency_ms=first_ms)
+                                                except Exception:
+                                                    pass
+                                            await ws.send_json({
+                                                "type": "audio", "seq": seq,
+                                                "stream": True,
+                                                "data": base64.b64encode(audio).decode(),
+                                                "text": spoken,
+                                            })
+                                            seq += 1
+                                            stream_state["audio_sent"] = seq
+                                    except Exception as e:
+                                        log.debug(f"stream synth worker: {e}")
+                                    finally:
+                                        sent_q.task_done()
+
+                            synth_task = asyncio.create_task(_synthesize_worker())
+                            streamed_text = ""
+                            raw_response_text = ""
+                            try:
+                                async for item_type, content in generate_response_stream(
+                                    user_text, task_manager, cached_projects, history,
+                                    last_response=last_fixo_response,
+                                    session_summary=session_summary,
+                                ):
+                                    if item_type == "sentence":
+                                        stream_state["completed"] = True
+                                        streamed_text += (" " if streamed_text else "") + content
+                                        await sent_q.put(content)
+                                    elif item_type == "raw":
+                                        raw_response_text = content
+                            finally:
+                                await sent_q.join()
+                                await sent_q.put(None)
+                                try:
+                                    await synth_task
+                                except Exception:
+                                    pass
+                                if stream_state["audio_sent"]:
+                                    try:
+                                        await ws.send_json({"type": "stream_end", "text": streamed_text})
+                                    except Exception:
+                                        pass
+
+                            if stream_state["completed"]:
+                                response_text = streamed_text or "Right away, sir."
+                                stream_audio_count = stream_state["audio_sent"]
+
+                            # Check for action tags embedded in LLM response (use RAW text)
+                            clean_response, embedded_action = extract_action(raw_response_text or response_text)
                             if embedded_action:
                                 log.info(f"LLM embedded action: {embedded_action}")
                                 response_text = clean_response
@@ -3282,7 +4921,11 @@ async def voice_handler(ws: WebSocket):
                                     elif action_type == "open_app":
                                         response_text = f"Opening {embedded_action['target']}, sir."
                                     elif action_type == "close_app":
-                                        response_text = f"Closing {embedded_action['target']}, sir."
+                                        target_low = embedded_action['target'].lower()
+                                        if any(k in target_low for k in ("gods eye", "god's eye", "gev", "globe view")):
+                                            response_text = "Returning tactical display to core display, sir."
+                                        else:
+                                            response_text = f"Closing {embedded_action['target']}, sir."
                                     elif action_type == "spotify":
                                         response_text = "Controlling Spotify now, sir."
                                     elif action_type == "whatsapp":
@@ -3295,6 +4938,18 @@ async def voice_handler(ws: WebSocket):
                                         response_text = "Updating your calendar, sir."
                                     elif action_type == "browse":
                                         response_text = f"Opening that for you, sir."
+                                    elif action_type == "gev_fly":
+                                        response_text = f"Navigating planetary optics to {embedded_action['target']}, sir."
+                                    elif action_type == "gev_track":
+                                        response_text = f"Locking planetary telemetry on {embedded_action['target']}, sir."
+                                    elif action_type == "gev_sensor":
+                                        response_text = f"Sensor optics set to {embedded_action['target']} mode, sir."
+                                    elif action_type == "gev_view":
+                                        response_text = f"Tactical viewport set to {embedded_action['target']} view, sir."
+                                    elif action_type == "gev_reset":
+                                        response_text = "Resetting viewport to global orbit, sir."
+                                    elif action_type == "gev_layer":
+                                        response_text = "Updating planetary intelligence layer, sir."
                                     else:
                                         response_text = "Right away, sir."
 
@@ -3302,8 +4957,13 @@ async def voice_handler(ws: WebSocket):
                                     from actions import open_macos_app
                                     asyncio.create_task(open_macos_app(embedded_action["target"]))
                                 elif embedded_action["action"] == "close_app":
-                                    from actions import close_macos_app
-                                    asyncio.create_task(close_macos_app(embedded_action["target"]))
+                                    target_low = embedded_action["target"].lower()
+                                    if any(k in target_low for k in ("gods eye", "god's eye", "gev", "globe view")):
+                                        if ws:
+                                            asyncio.create_task(ws.send_json({"type": "gev_action", "action": "view", "mode": "core"}))
+                                    else:
+                                        from actions import close_macos_app
+                                        asyncio.create_task(close_macos_app(embedded_action["target"]))
                                 elif embedded_action["action"] in ("schedule", "schedule_event", "calendar_schedule"):
                                     from actions import execute_action
                                     asyncio.create_task(execute_action(embedded_action))
@@ -3433,7 +5093,7 @@ async def voice_handler(ws: WebSocket):
                                         asyncio.create_task(create_apple_note(title.strip(), body.strip()))
                                         log.info(f"Apple Note created: {title.strip()}")
                                     else:
-                                        asyncio.create_task(create_apple_note("JARVIS Note", target))
+                                        asyncio.create_task(create_apple_note("FixO Note", target))
                                 elif embedded_action["action"] == "screen":
                                     asyncio.create_task(_lookup_and_report("screen", _do_screen_lookup, ws, history=history, voice_state=voice_state))
                                 elif embedded_action["action"] == "read_note":
@@ -3452,6 +5112,38 @@ async def voice_handler(ws: WebSocket):
                                             except Exception:
                                                 pass
                                     asyncio.create_task(_read_and_report(embedded_action["target"].strip(), ws))
+                                elif embedded_action["action"] == "gev_fly":
+                                    if ws:
+                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "fly", "target": embedded_action["target"].strip()}))
+                                elif embedded_action["action"] == "gev_track":
+                                    target = embedded_action["target"].strip()
+                                    t_id = target
+                                    t_type = "flight"
+                                    if "|||" in target:
+                                        t_id, _, t_type = target.partition("|||")
+                                        t_id = t_id.strip()
+                                        t_type = t_type.strip()
+                                    if ws:
+                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "track", "target": t_id, "track_type": t_type}))
+                                elif embedded_action["action"] == "gev_sensor":
+                                    if ws:
+                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "sensor", "mode": embedded_action["target"].strip().lower()}))
+                                elif embedded_action["action"] == "gev_view":
+                                    if ws:
+                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "view", "mode": embedded_action["target"].strip().lower()}))
+                                elif embedded_action["action"] == "gev_reset":
+                                    if ws:
+                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "reset"}))
+                                elif embedded_action["action"] == "gev_layer":
+                                    target = embedded_action["target"].strip()
+                                    layer = target
+                                    enabled = True
+                                    if "|||" in target:
+                                        layer, _, st = target.partition("|||")
+                                        layer = layer.strip()
+                                        enabled = st.strip().lower() not in ("off", "disable", "false", "0")
+                                    if ws:
+                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "layer", "layer": layer, "enabled": enabled}))
 
                 # Update history
                 history.append({"role": "user", "content": user_text})
@@ -3486,10 +5178,10 @@ async def voice_handler(ws: WebSocket):
                 # Calculate turn latency and record chat / activity
                 turn_latency_ms = (time.time() - start_turn_time) * 1000
                 used_action = action if "action" in locals() and action else (embedded_action if "embedded_action" in locals() and embedded_action else None)
-                model_used = getattr(brain, "last_model_used", "ollama/jarvis-gemma")
+                model_used = getattr(brain, "last_model_used", brain.fast_brain)
 
-                jarvis_chat_msg = record_chat(
-                    role="jarvis",
+                fixo_chat_msg = record_chat(
+                    role="fixo",
                     text=response_text,
                     action=used_action,
                     model=model_used,
@@ -3497,26 +5189,49 @@ async def voice_handler(ws: WebSocket):
                 )
                 record_activity(
                     category="action" if used_action else "model",
-                    title=f"JARVIS: {response_text[:80]}",
+                    title=f"FixO: {response_text[:80]}",
                     details=f"Model: {model_used} | Latency: {turn_latency_ms:.0f}ms",
                     latency_ms=turn_latency_ms,
                 )
                 try:
-                    await ws.send_json({"type": "chat_event", "message": jarvis_chat_msg})
+                    await ws.send_json({"type": "chat_event", "message": fixo_chat_msg})
                 except Exception:
                     pass
 
-                # TTS
-                tts = strip_markdown_for_tts(response_text)
-                await ws.send_json({"type": "status", "state": "speaking"})
-                audio = await synthesize_speech(tts)
-                if audio:
-                    await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": response_text})
+                # TTS (skipped when the streaming path already spoke — Phase 2.2)
+                if stream_audio_count:
+                    log.info(f"FixO: {response_text} (streamed in {stream_audio_count} sentence(s))")
                 else:
-                    await ws.send_json({"type": "text", "text": response_text})
-                    await ws.send_json({"type": "status", "state": "idle"})
-                log.info(f"JARVIS: {response_text}")
-                last_jarvis_response = response_text
+                    tts_clean_text = strip_markdown_for_tts(response_text)
+                    await ws.send_json({"type": "status", "state": "speaking"})
+                    audio = await synthesize_speech(tts_clean_text)
+                    if audio:
+                        await ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": response_text})
+                    else:
+                        await ws.send_json({"type": "text", "text": response_text})
+                        await ws.send_json({"type": "status", "state": "idle"})
+                    log.info(f"FixO: {response_text}")
+                last_fixo_response = response_text
+
+                # Phase 3.3/3.4: salience observation + intent outcome
+                try:
+                    _turn_action = action if "action" in locals() and action else None
+                    if not _turn_action and "embedded_action" in locals():
+                        _turn_action = embedded_action
+                    salience.observe_turn(
+                        user_text, response_text, action=_turn_action,
+                        projects=[p.get("name", "") for p in (cached_projects or [])],
+                        apps=list(APP_ALIASES.values()))
+                    if last_decision_id["id"]:
+                        intent_router.update_outcome(last_decision_id["id"], "executed_ok")
+                        last_decision_id["id"] = 0
+                        if _turn_action:
+                            success_tracker.log_task(
+                                "voice_intent",
+                                f"{_turn_action.get('action', '')}:{_turn_action.get('target', '')[:60]}",
+                                True, 0, time.time() - start_turn_time)
+                except Exception as e:
+                    log.debug(f"salience observe: {e}")
 
             except Exception as e:
                 log.error(f"Error: {e}", exc_info=True)
@@ -3537,6 +5252,22 @@ async def voice_handler(ws: WebSocket):
         log.error(f"WebSocket error: {e}", exc_info=True)
     finally:
         task_manager.unregister_websocket(ws)
+        ambient.gate["connected"] = bool(task_manager._websockets)
+        ambient.gate["sleeping"] = False
+        ambient.gate["playing"] = False
+        try:
+            await tts.unduck_spotify()  # Phase 2.3: never leave music ducked
+        except Exception:
+            pass
+        if reader_task:
+            reader_task.cancel()
+        if ear_pump_task:
+            ear_pump_task.cancel()
+        if ear_daemon:
+            try:
+                await ear_daemon.stop()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -3618,7 +5349,7 @@ async def api_test_provider(body: KeyTest):
     provider = (body.provider or "").strip().lower()
     if provider == "ollama":
         try:
-            model = body.key_value or os.getenv("OLLAMA_MODEL", "jarvis-qwen")
+            model = body.key_value or os.getenv("OLLAMA_MODEL", "fixo-qwen")
             if not model.startswith("ollama/"):
                 model = f"ollama/{model}"
             await litellm.acompletion(
@@ -3751,6 +5482,32 @@ async def api_system_activity():
     except Exception:
         chip = "Apple M4"
 
+    # Query local GPU / VRAM usage from Ollama
+    gpu_vram_gb = 0.0
+    gpu_models = []
+    try:
+        req = urllib.request.Request("http://localhost:11434/api/ps", headers={"User-Agent": "FixO"})
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
+            ps_data = json.loads(resp.read().decode())
+            for m in ps_data.get("models", []):
+                vram_bytes = m.get("size_vram", m.get("size", 0))
+                vram_gb = round(vram_bytes / (1024**3), 2)
+                gpu_vram_gb += vram_gb
+                gpu_models.append(f"{m.get('name', 'model')} ({vram_gb} GB)")
+    except Exception:
+        pass
+
+    # Query thermal status
+    thermal_status = "Nominal (Cool)"
+    try:
+        therm_out = subprocess.check_output(["pmset", "-g", "therm"], timeout=1).decode()
+        if "warning" in therm_out.lower() or "throttle" in therm_out.lower():
+            thermal_status = "Thermal Throttling Active"
+    except Exception:
+        pass
+
+    active_brain_label = getattr(brain, "last_model_used", brain.fast_brain)
+
     return {
         "metrics": {
             "cpu": {
@@ -3766,10 +5523,20 @@ async def api_system_activity():
             "chip": chip,
             "gpu": {
                 "name": f"{chip} Unified GPU",
-                "status": "Nominal / Active",
+                "status": f"Active ({thermal_status})",
+                "vram_used_gb": round(gpu_vram_gb, 1),
+                "total_vram_gb": total_gb,
+                "loaded_models": gpu_models or ["None"],
                 "memory": f"{total_gb} GB Unified UMA",
                 "neural_engine": "Active (Apple Neural Engine 16-Core)",
             },
+            "brain": {
+                "active_model": active_brain_label,
+                "fast_brain": brain.fast_brain,
+                "analytical_brain": brain.butler_brain,
+                "is_omni": bool(USE_OMNIROUTE),
+            },
+            "thermal": thermal_status,
             "uptime_seconds": int(time.time() - _session_start),
             "active_tasks": len(task_manager.get_all_tasks()) if hasattr(task_manager, "get_all_tasks") else 0,
         },
@@ -3864,8 +5631,13 @@ async def api_chat_send(body: ChatSendMessage):
         res = await execute_action(action)
         response_text = res.get("confirmation", "Understood, sir.")
     else:
+        recent_history = [
+            {"role": "assistant" if m.get("role") in ("fixo", "jarvis") else "user", "content": m.get("text", "")}
+            for m in _chat_history[-20:]
+            if m.get("text")
+        ]
         response_text = await generate_response(
-            user_text, task_manager, cached_projects, [],
+            user_text, task_manager, cached_projects, recent_history,
         )
         clean_resp, emb_action = extract_action(response_text)
         if emb_action:
@@ -3875,19 +5647,19 @@ async def api_chat_send(body: ChatSendMessage):
             response_text = clean_resp or "Right away, sir."
 
     turn_latency_ms = (time.time() - start_turn_time) * 1000
-    model_used = getattr(brain, "last_model_used", "ollama/jarvis-gemma")
-    jarvis_chat_msg = record_chat(
-        role="jarvis",
+    model_used = getattr(brain, "last_model_used", brain.fast_brain)
+    fixo_chat_msg = record_chat(
+        role="fixo",
         text=response_text,
         action=used_action,
         model=model_used,
         latency_ms=turn_latency_ms,
     )
-    record_activity("model" if not used_action else "action", f"JARVIS: {response_text[:80]}", latency_ms=turn_latency_ms)
+    record_activity("model" if not used_action else "action", f"FixO: {response_text[:80]}", latency_ms=turn_latency_ms)
 
     return {
         "user_message": user_chat_msg,
-        "jarvis_message": jarvis_chat_msg,
+        "fixo_message": fixo_chat_msg,
     }
 
 
@@ -3913,7 +5685,7 @@ async def api_save_preferences(body: PreferencesUpdate):
 
 @app.post("/api/restart")
 async def api_restart():
-    """Restart the JARVIS server."""
+    """Restart the FixO server."""
     log.info("Restart requested — shutting down in 2 seconds")
     async def _restart():
         await asyncio.sleep(2)
@@ -3925,12 +5697,12 @@ async def api_restart():
 
 @app.post("/api/fix-self")
 async def api_fix_self():
-    """Enter work mode in the JARVIS repo — JARVIS can now fix himself."""
-    jarvis_dir = str(Path(__file__).parent)
-    fix_prompt = build_task_brief("Inspect the JARVIS project and fix the most immediate issue that is blocking the product.")
-    await open_claude_in_project(jarvis_dir, fix_prompt)
-    log.info("Work mode: JARVIS repo opened for self-improvement")
-    return {"status": "work_mode_active", "path": jarvis_dir}
+    """Enter work mode in the FixO repo — FixO can now fix himself."""
+    fixo_dir = str(Path(__file__).parent)
+    fix_prompt = build_task_brief("Inspect the FixO project and fix the most immediate issue that is blocking the product.")
+    await open_claude_in_project(fixo_dir, fix_prompt)
+    log.info("Work mode: FixO repo opened for self-improvement")
+    return {"status": "work_mode_active", "path": fixo_dir}
 
 
 # ---------------------------------------------------------------------------
@@ -3958,7 +5730,7 @@ if __name__ == "__main__":
     import argparse
     import uvicorn
 
-    parser = argparse.ArgumentParser(description="JARVIS Server")
+    parser = argparse.ArgumentParser(description="FixO Server")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host")
     parser.add_argument("--port", type=int, default=8340, help="Bind port")
     parser.add_argument("--reload", action="store_true", help="Auto-reload on changes")

@@ -5,14 +5,13 @@ Stores metrics in SQLite for analysis and learning.
 """
 
 import logging
-import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-log = logging.getLogger("jarvis.tracking")
+from db import DB_PATH, get_connection
 
-DB_PATH = Path(__file__).parent / "jarvis_data.db"
+log = logging.getLogger("jarvis.tracking")
 
 
 class SuccessTracker:
@@ -20,8 +19,7 @@ class SuccessTracker:
 
     def __init__(self, db_path: str = None):
         self.db_path = db_path or str(DB_PATH)
-        self.db = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        self.db = get_connection(self.db_path)
         self._create_tables()
 
     def _create_tables(self):

@@ -1,0 +1,54 @@
+# FixO WER acceptance menu (Phase 1.6) — one phrase per line.
+# Lines starting with # are comments. Contraction-free on purpose
+# ("what is" not "what's") so TTS reference == expected transcript.
+# Categories: system commands, coding/work-mode, research/info, names, conversational.
+Open Terminal
+Close Spotify
+Play Bohemian Rhapsody on Spotify
+Open Visual Studio Code
+Open Brave
+What time is it
+What is on my calendar today
+When is my next meeting
+Check my unread mail
+What is the weather like today
+Build a React landing page for my portfolio
+Fix the bug in the login component
+Refactor the API integration module
+Run the test suite
+Commit the changes
+Show recent dispatches
+Cancel the build
+Open Ollama and check the logs
+Start a work session on Jarvis
+Deploy the landing page
+Research the latest news on quantum computing
+Browse to the GitHub trending page
+Find flights to Dubai
+Read my last note
+Create a note called shopping list
+Summarize this article for me
+Search for rust async patterns
+Take a screenshot of my screen
+What is my current location
+Calculate the route time to the airport
+Abrar
+OpenCode
+Gemini Flash
+Whisper transcription
+Three.js particle orb
+FastAPI WebSocket server
+SQLite memory graph
+LiteLLM model router
+Visual Studio Code settings
+FixO system status
+Good morning Fixo
+Tell me a joke
+Who are you
+What can you do
+Remind me to call the dentist
+Set a task to review the pull request
+Remember that I prefer TypeScript
+What did I ask you last
+Speak slower please
+Never mind

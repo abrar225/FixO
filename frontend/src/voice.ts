@@ -18,6 +18,7 @@ export interface VoiceInput {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 declare const webkitSpeechRecognition: any;
 
+// Primary wake phrases
 const WAKE_PHRASES = [
   "hey fixo",
   "fixo",
@@ -31,6 +32,15 @@ const WAKE_PHRASES = [
   "wake up jarvis",
   "start listening",
   "are you there jarvis",
+];
+
+// Phonetic variants Chrome's speech engine commonly produces for "FixO"
+// (misrecognitions due to "FixO" being a made-up word)
+const FIXO_PHONETIC_VARIANTS = [
+  "fix o", "fix-o", "fixer", "fixed", "fixed o", "fisica", "fishy",
+  "fisco", "fresco", "fixico", "vixo", "pixo", "six o", "flixo",
+  "fikso", "fixture", "ficko", "fix you", "fix oh", "fix", "fig o",
+  "fix ow", "fixer o", "fix au",
 ];
 
 const SLEEP_PHRASES = [
@@ -77,12 +87,31 @@ export function createVoiceInput(
   let shouldListen = false;
   let paused = false;
   let sleeping = false;
+  let restartTimeout: any = null;
+
+  function safeStart() {
+    if (!shouldListen || paused) return;
+    try {
+      recognition.start();
+    } catch (err: any) {
+      if (err.name !== "InvalidStateError") {
+        console.debug("[voice] recognition start:", err.message || err);
+      }
+    }
+  }
 
   function matchesWakeWord(text: string): string | null {
     const t = text.toLowerCase().trim();
+    // Exact phrase match
     for (const phrase of WAKE_PHRASES) {
       if (t === phrase || t.startsWith(phrase + " ") || t.endsWith(" " + phrase) || t.includes(" " + phrase + " ")) {
         return phrase;
+      }
+    }
+    // Phonetic fuzzy match for "FixO" misrecognitions
+    for (const variant of FIXO_PHONETIC_VARIANTS) {
+      if (t === variant || t.startsWith(variant + " ") || t.includes(" " + variant + " ") || t.endsWith(" " + variant)) {
+        return "fixo";
       }
     }
     return null;
@@ -104,18 +133,18 @@ export function createVoiceInput(
       const text = event.results[i][0].transcript.trim();
       if (!text) continue;
 
+      console.log(`[voice] heard: "${text}" (final: ${isFinal}, sleeping: ${sleeping})`);
+
       if (sleeping) {
-        // In sleep mode: only wake up on final wake word match
-        if (isFinal) {
-          const wakeMatch = matchesWakeWord(text);
-          if (wakeMatch) {
-            console.log(`[voice] Wake word detected: "${wakeMatch}"`);
-            sleeping = false;
-            callbacks?.onWakeWord?.(wakeMatch);
-          }
+        // Check both interim and final results for wake word — faster response
+        const wakeMatch = matchesWakeWord(text);
+        if (wakeMatch) {
+          console.log(`[voice] Wake word detected: "${wakeMatch}"`);
+          sleeping = false;
+          callbacks?.onWakeWord?.(wakeMatch);
         }
       } else {
-        // In active mode: check for sleep commands on final transcript
+        // In active mode: check for sleep commands on final transcript only
         if (isFinal) {
           const sleepMatch = matchesSleepCommand(text);
           if (sleepMatch) {
@@ -132,24 +161,24 @@ export function createVoiceInput(
 
   recognition.onend = () => {
     if (shouldListen && !paused) {
-      try {
-        recognition.start();
-      } catch {
-        // Already started
-      }
+      clearTimeout(restartTimeout);
+      restartTimeout = setTimeout(safeStart, 200);
     }
   };
 
   recognition.onerror = (event: any) => {
-    if (event.error === "not-allowed") {
-      onError("Microphone access denied. Please allow microphone access.");
+    console.warn("[voice] recognition error:", event.error);
+    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+      onError("Microphone access denied. Please click the mic icon in Chrome address bar to allow.");
       shouldListen = false;
-    } else if (event.error === "no-speech") {
-      // Normal, just restart
-    } else if (event.error === "aborted") {
-      // Expected during pause
+    } else if (event.error === "network") {
+      clearTimeout(restartTimeout);
+      restartTimeout = setTimeout(safeStart, 1000);
+    } else if (event.error === "aborted" || event.error === "no-speech") {
+      // Expected during silence or pause
     } else {
-      console.warn("[voice] recognition error:", event.error);
+      clearTimeout(restartTimeout);
+      restartTimeout = setTimeout(safeStart, 400);
     }
   };
 
@@ -157,29 +186,27 @@ export function createVoiceInput(
     start() {
       shouldListen = true;
       paused = false;
-      try {
-        recognition.start();
-      } catch {
-        // Already started
-      }
+      safeStart();
     },
     stop() {
       shouldListen = false;
       paused = false;
-      recognition.stop();
+      clearTimeout(restartTimeout);
+      try {
+        recognition.stop();
+      } catch {}
     },
     pause() {
       paused = true;
-      recognition.stop();
+      clearTimeout(restartTimeout);
+      try {
+        recognition.stop();
+      } catch {}
     },
     resume() {
       paused = false;
       if (shouldListen) {
-        try {
-          recognition.start();
-        } catch {
-          // Already started
-        }
+        safeStart();
       }
     },
     setSleeping(val: boolean) {
@@ -187,6 +214,112 @@ export function createVoiceInput(
     },
     isSleeping: () => sleeping,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Mic PCM stream (native STT transport — Phase 1.2)
+// ---------------------------------------------------------------------------
+
+export interface MicStream {
+  start(): Promise<void>;
+  stop(): void;
+  isActive(): boolean;
+}
+
+// Worklet: linear-interpolation resampler to 16 kHz, float32 -> Int16 LE,
+// flushed in 640-sample (40 ms) frames.
+const PCM_SLICER_WORKLET = `
+class PCMSlicer extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ratio = sampleRate / 16000;
+    this.phase = this.ratio;
+    this.prev = 0;
+    this.out = new Int16Array(640);
+    this.outLen = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const cur = ch[i];
+      this.phase += 1;
+      while (this.phase >= this.ratio) {
+        this.phase -= this.ratio;
+        const t = 1 - this.phase / this.ratio;
+        const v = this.prev + (cur - this.prev) * t;
+        const s = v < -1 ? -1 : v > 1 ? 1 : v;
+        this.out[this.outLen++] = (s < 0 ? s * 32768 : s * 32767) | 0;
+        if (this.outLen >= 640) {
+          const buf = this.out.buffer;
+          this.port.postMessage(buf, [buf]);
+          this.out = new Int16Array(640);
+          this.outLen = 0;
+        }
+      }
+      this.prev = cur;
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-slicer', PCMSlicer);
+`;
+
+export function createMicStream(
+  onChunk: (pcm: ArrayBuffer) => void,
+  onError: (msg: string) => void
+): MicStream {
+  let ctx: AudioContext | null = null;
+  let stream: MediaStream | null = null;
+  let node: AudioWorkletNode | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let active = false;
+
+  async function start() {
+    if (active) return;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+      ctx = new AudioContext();
+      if (ctx.state === "suspended") await ctx.resume();
+      const url = URL.createObjectURL(new Blob([PCM_SLICER_WORKLET], { type: "application/javascript" }));
+      await ctx.audioWorklet.addModule(url);
+      URL.revokeObjectURL(url);
+      source = ctx.createMediaStreamSource(stream);
+      node = new AudioWorkletNode(ctx, "pcm-slicer");
+      node.port.onmessage = (e: MessageEvent) => {
+        if (active && e.data instanceof ArrayBuffer) onChunk(e.data);
+      };
+      source.connect(node);
+      node.connect(ctx.destination);
+      active = true;
+      console.log(`[mic] PCM stream active @ ${ctx.sampleRate} Hz -> 16 kHz s16le`);
+    } catch (err: any) {
+      onError("Mic stream unavailable: " + (err?.message || err));
+      stop();
+    }
+  }
+
+  function stop() {
+    active = false;
+    try { node?.port.close(); } catch {}
+    try { node?.disconnect(); } catch {}
+    try { source?.disconnect(); } catch {}
+    try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
+    try { if (ctx && ctx.state !== "closed") ctx.close(); } catch {}
+    node = null;
+    source = null;
+    stream = null;
+    ctx = null;
+  }
+
+  return { start, stop, isActive: () => active };
 }
 
 // ---------------------------------------------------------------------------
@@ -238,9 +371,8 @@ export function createAudioPlayer(): AudioPlayer {
 
   return {
     async enqueue(base64: string) {
-      // Resume audio context (browser autoplay policy)
       if (audioCtx.state === "suspended") {
-        await audioCtx.resume();
+        audioCtx.resume().catch(() => {});
       }
 
       try {
@@ -254,8 +386,13 @@ export function createAudioPlayer(): AudioPlayer {
         if (!isPlaying) playNext();
       } catch (err) {
         console.error("[audio] decode error:", err);
-        // Skip bad audio, continue
-        if (!isPlaying && queue.length > 0) playNext();
+        if (!isPlaying) {
+          if (queue.length > 0) {
+            playNext();
+          } else {
+            finishedCallback?.();
+          }
+        }
       }
     },
 

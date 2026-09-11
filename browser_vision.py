@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from applescript import run_applescript
+
 log = logging.getLogger("jarvis.browser_vision")
 
 # Supported macOS browsers
@@ -85,24 +87,15 @@ async def get_active_browser_tab(browser: str = "Google Chrome") -> Optional[Act
         return ""
         """
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+    ok, res, _ = await run_applescript(script, timeout=4.0, bridge_name="browser_vision", quiet=True)
+    if ok and res and "|||" in res:
+        title, _, url = res.partition("|||")
+        return ActiveTabInfo(
+            browser=app_name,
+            title=title.strip(),
+            url=url.strip(),
+            is_active=True,
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3)
-        res = stdout.decode().strip()
-        if res and "|||" in res:
-            title, _, url = res.partition("|||")
-            return ActiveTabInfo(
-                browser=app_name,
-                title=title.strip(),
-                url=url.strip(),
-                is_active=True,
-            )
-    except Exception as e:
-        log.debug(f"get_active_browser_tab error for {app_name}: {e}")
 
     return None
 
@@ -133,20 +126,9 @@ async def execute_javascript_in_active_tab(js_code: str, browser: str = "Google 
         return ""
         """
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=4)
-        if proc.returncode == 0:
-            return stdout.decode().strip()
-        else:
-            log.debug(f"JS execution in {app_name} failed: {stderr.decode()[:150]}")
-    except Exception as e:
-        log.debug(f"execute_javascript_in_active_tab error: {e}")
-
+    ok, stdout, stderr = await run_applescript(script, timeout=5.0, bridge_name="browser_vision", quiet=True)
+    if ok:
+        return stdout.strip()
     return ""
 
 

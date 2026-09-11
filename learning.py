@@ -6,15 +6,14 @@ and suggests relevant context based on patterns.
 """
 
 import logging
-import sqlite3
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-log = logging.getLogger("jarvis.learning")
+from db import DB_PATH, get_connection
 
-DB_PATH = Path(__file__).parent / "jarvis_data.db"
+log = logging.getLogger("jarvis.learning")
 
 
 @dataclass
@@ -32,8 +31,7 @@ class UsageLearner:
 
     def __init__(self, db_path: str = None):
         self.db_path = db_path or str(DB_PATH)
-        self.db = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        self.db = get_connection(self.db_path)
         self._ensure_tables()
 
     def _ensure_tables(self):

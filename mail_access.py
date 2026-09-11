@@ -24,29 +24,14 @@ async def _ensure_mail_running():
     pass
 
 
-async def _run_mail_script(script: str, timeout: float = 20) -> str:
+from applescript import run_applescript
+
+
+async def _run_mail_script(script: str, timeout: float = 8.0) -> str:
     """Run an AppleScript against Mail.app and return output."""
     await _ensure_mail_running()
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-
-        if proc.returncode != 0:
-            err = stderr.decode().strip()[:200]
-            log.warning(f"Mail script failed: {err}")
-            return ""
-
-        return stdout.decode().strip()
-    except asyncio.TimeoutError:
-        log.warning("Mail script timed out")
-        return ""
-    except Exception as e:
-        log.warning(f"Mail script error: {e}")
-        return ""
+    ok, stdout, stderr = await run_applescript(script, timeout=timeout, bridge_name="mail")
+    return stdout if ok else ""
 
 
 async def get_accounts() -> list[str]:
@@ -82,7 +67,9 @@ tell application "Mail"
 end tell
 """
     raw = await _run_mail_script(script)
-    result = {"total": 0, "accounts": {}}
+    if not raw:
+        return {"total": 0, "accounts": {}, "ok": False}
+    result = {"total": 0, "accounts": {}, "ok": True}
     for line in raw.split("\n"):
         line = line.strip()
         if ":" in line:
@@ -385,3 +372,8 @@ def _short_sender(sender: str) -> str:
     if "@" in sender:
         return sender.split("@")[0]
     return sender
+
+
+# Aliases for cross-module compatibility
+get_unread_emails = get_unread_messages
+format_emails_for_context = format_messages_for_context

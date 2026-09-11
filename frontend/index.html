@@ -3,48 +3,244 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FixO — Voice AI Assistant</title>
+    <title>FixO — Autonomous Neural Workstation</title>
+    <!-- Sci-Fi HUD & Futuristic Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Orbitron:wght@400;500;600;700;800;900&family=Share+Tech+Mono&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
+    <!-- Background Holographic Grid & Scanline FX -->
+    <div class="hud-scanlines" aria-hidden="true"></div>
+    <div class="hud-vignette" aria-hidden="true"></div>
+
+    <!-- Central 3D Three.js Arc Reactor Canvas -->
     <canvas id="orb-canvas"></canvas>
 
-    <!-- Minimal controls — top right -->
-    <div id="controls">
-      <button id="btn-chat" title="Chat History & Commands">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+    <!-- God's Eye View 3D Globe Viewport Container -->
+    <div id="gev-viewport-container" class="gev-viewport-container mode-core"></div>
+
+    <!-- Full-Screen Tactical Holographic HUD Overlay (Parallax Layer) -->
+    <div id="tactical-hud" class="tactical-hud-container">
+      
+      <!-- TOP-LEFT: System Telemetry & Mission Clock -->
+      <header class="hud-corner hud-top-left">
+        <div class="hud-bracket-top-left"></div>
+        <div class="hud-brand-row">
+          <div class="hud-reactor-icon">
+            <span class="pulse-ring"></span>
+          </div>
+          <div class="hud-brand-text">
+            <h1 class="hud-title">STARK INDUSTRIES</h1>
+            <span class="hud-subtitle">MARK VII // NEURAL AI INTERFACE</span>
+          </div>
+        </div>
+
+        <div class="hud-clock-row">
+          <span class="hud-clock-local" id="hud-time-local">00:00:00</span>
+          <span class="hud-clock-ms" id="hud-time-ms">00</span>
+          <span class="hud-clock-utc" id="hud-time-utc">UTC 00:00:00</span>
+        </div>
+
+        <div class="hud-diag-row">
+          <div class="hud-diag-item">
+            <span class="diag-label">STATUS</span>
+            <span class="diag-val text-cyan" id="hud-sys-status">SYS.ONLINE</span>
+          </div>
+          <div class="hud-diag-item">
+            <span class="diag-label">CLEARANCE</span>
+            <span class="diag-val text-gold">LEVEL 5</span>
+          </div>
+          <div class="hud-diag-item">
+            <span class="diag-label">PROTOCOL</span>
+            <span class="diag-val text-cyan">STANDBY</span>
+          </div>
+          <div class="hud-diag-item gev-telemetry-item" id="hud-gev-telemetry" style="display: none;">
+            <span class="diag-label">GEV SATELLITE FIX</span>
+            <span class="diag-val text-gold" id="hud-gev-coords">00.00° N, 00.00° E</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- TOP-RIGHT: Neural Brain Matrix & Telemetry -->
+      <aside class="hud-corner hud-top-right">
+        <div class="hud-bracket-top-right"></div>
+        <div class="hud-routing-header">
+          <span class="hud-tag">NEURAL ROUTE</span>
+          <span class="hud-ping" id="hud-ping-val">
+            <span class="ping-dot"></span> 180ms
+          </span>
+        </div>
+
+        <div class="hud-routing-body">
+          <div class="route-item">
+            <span class="route-label">FAST BRAIN</span>
+            <span class="route-value text-cyan" id="hud-fast-brain-label">Groq Llama-3.3 70B</span>
+          </div>
+          <div class="route-item">
+            <span class="route-label">REASON & VISION</span>
+            <span class="route-value text-gold" id="hud-vision-brain-label">Gemini 2.5 Flash</span>
+          </div>
+          <div class="route-item">
+            <span class="route-label">FALLBACK</span>
+            <span class="route-value text-dim">NVIDIA Nemotron / Local</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- CENTER HUD: Reticle & Arc State Display -->
+      <main class="hud-center-reticle">
+        <div class="reticle-target-crosshair" aria-hidden="true"></div>
+        <div id="status-text" class="hud-status-text">INITIALIZING...</div>
+        <div id="jarvis-label" class="hud-jarvis-label">FixO</div>
+      </main>
+
+      <!-- BOTTOM-LEFT: Acoustic Sensor Matrix & Oscilloscope -->
+      <section class="hud-corner hud-bottom-left">
+        <div class="hud-bracket-bottom-left"></div>
+        <div class="hud-audio-header">
+          <span class="hud-tag">ACOUSTIC SPECTRUM</span>
+          <span class="clap-sensor-badge" id="clap-sensor-badge">
+            <span class="clap-indicator" id="clap-dot-1"></span>
+            <span class="clap-indicator" id="clap-dot-2"></span>
+            <span class="clap-indicator" id="clap-dot-3"></span>
+            <span class="clap-text">CLAP SENSOR ARMED</span>
+          </span>
+        </div>
+
+        <!-- Real-Time Bilateral Oscilloscope Canvas -->
+        <div class="hud-canvas-box">
+          <canvas id="audio-visualizer-canvas"></canvas>
+        </div>
+
+        <div class="hud-audio-meta">
+          <span>STT: <strong id="hud-stt-mode-label" class="text-cyan">WEBSPEECH / NATIVE</strong></span>
+          <span>CHANNELS: <strong class="text-cyan">STEREO BINAURAL</strong></span>
+        </div>
+      </section>
+
+      <!-- BOTTOM-RIGHT: Workstation Subroutines & Hotkeys -->
+      <nav class="hud-corner hud-bottom-right" aria-label="Workstation Subsystems">
+        <div class="hud-bracket-bottom-right"></div>
+        <div class="hud-subsystems-header">
+          <span class="hud-tag">ACTIVE SUBROUTINES</span>
+          <span class="subsystems-dot">● ACTIVE</span>
+        </div>
+
+        <div class="hud-subsystems-list">
+          <div class="subsystem-pill active">
+            <span class="pill-dot"></span> Calendar
+          </div>
+          <div class="subsystem-pill active">
+            <span class="pill-dot"></span> Mail (RO)
+          </div>
+          <div class="subsystem-pill active">
+            <span class="pill-dot"></span> Notes
+          </div>
+          <div class="subsystem-pill active">
+            <span class="pill-dot"></span> Terminal
+          </div>
+          <div class="subsystem-pill active">
+            <span class="pill-dot"></span> Memory Graph
+          </div>
+        </div>
+
+        <div class="hud-hotkeys-row">
+          <span><kbd>H</kbd> HUD</span>
+          <span><kbd>G</kbd> GLOBE</span>
+          <span><kbd>SPACE</kbd> PTT</span>
+          <span><kbd>C</kbd> CHAT</span>
+          <span><kbd>A</kbd> TELEMETRY</span>
+          <span><kbd>M</kbd> MUTE</span>
+        </div>
+      </nav>
+    </div>
+
+    <!-- Tactical HUD Quick-Action Dock (Top Center-Right) -->
+    <div id="controls" class="tactical-controls-dock">
+      <!-- 3D Globe / God's Eye View Toggle -->
+      <button id="btn-toggle-globe" class="hud-dock-btn" title="God's Eye View — Planetary 3D Globe (G)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="2" y1="12" x2="22" y2="12"></line>
+          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+        </svg>
+      </button>
+
+      <!-- HUD Telemetry Toggle -->
+      <button id="btn-toggle-hud" class="hud-dock-btn active" title="Toggle Tactical HUD (H)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+          <polyline points="2 17 12 22 22 17"></polyline>
+          <polyline points="2 12 12 17 22 12"></polyline>
+        </svg>
+      </button>
+
+      <!-- SFX Acoustic Feedback Toggle -->
+      <button id="btn-sound-fx" class="hud-dock-btn active" title="Toggle Futuristic SFX Audio">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+        </svg>
+      </button>
+
+      <!-- Push To Talk (PTT) Quick Mic Trigger -->
+      <button id="btn-ptt" class="hud-dock-btn" title="Push-to-Talk (Hold Space or Click)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+          <line x1="12" y1="19" x2="12" y2="23"></line>
+        </svg>
+      </button>
+
+      <!-- Chat & Command Log -->
+      <button id="btn-chat" class="hud-dock-btn" title="Chat & Intelligence Log (C)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
         </svg>
       </button>
-      <button id="btn-activity" title="Activity & Resource Telemetry">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+
+      <!-- Activity & Apple Silicon Telemetry -->
+      <button id="btn-activity" class="hud-dock-btn" title="System Telemetry & Hardware Load (A)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
         </svg>
       </button>
-      <button id="btn-mute" title="Mute/Unmute">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-          <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-          <line x1="12" y1="19" x2="12" y2="23"/>
+
+      <!-- Mute / Standby Switch -->
+      <button id="btn-mute" class="hud-dock-btn" title="Mute Microphone (M)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <line x1="1" y1="1" x2="23" y2="23"></line>
+          <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path>
+          <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path>
+          <line x1="12" y1="19" x2="12" y2="23"></line>
         </svg>
       </button>
-      <button id="btn-menu" title="Menu">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-          <circle cx="12" cy="12" r="1"/><circle cx="12" cy="5" r="1"/><circle cx="12" cy="19" r="1"/>
+
+      <!-- System Protocol Menu -->
+      <button id="btn-menu" class="hud-dock-btn" title="Protocol Configuration Menu">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="1"></circle>
+          <circle cx="12" cy="5" r="1"></circle>
+          <circle cx="12" cy="19" r="1"></circle>
         </svg>
       </button>
     </div>
 
-    <!-- Dropdown menu -->
-    <div id="menu-dropdown" style="display:none">
-      <button id="btn-settings">Settings</button>
-      <button id="btn-restart">Restart Server</button>
-      <button id="btn-fix-self">Fix Yourself</button>
+    <!-- Dropdown Menu -->
+    <div id="menu-dropdown" style="display: none">
+      <button id="btn-settings">System Configuration (S)</button>
+      <button id="btn-restart">Reboot Assistant Engine</button>
+      <button id="btn-fix-self">Diagnostics & Auto-Repair</button>
     </div>
 
-    <div id="status-text"></div>
-    <div id="jarvis-label">FixO</div>
-    <div id="error-text"></div>
+    <!-- Tactical Alert / Error Toast -->
+    <div id="error-text" class="hud-error-toast" role="alert"></div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

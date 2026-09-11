@@ -8,7 +8,6 @@ tracks which version was used, and calculates success rates per version.
 import logging
 import math
 import random
-import sqlite3
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
@@ -17,10 +16,11 @@ from typing import Optional
 
 import yaml
 
+from db import DB_PATH, get_connection
+
 log = logging.getLogger("jarvis.ab_testing")
 
 TEMPLATES_DIR = Path(__file__).parent / "templates" / "prompts"
-DB_PATH = Path(__file__).parent / "jarvis_data.db"
 
 # Minimum tasks per version before declaring a winner
 MIN_TASKS_FOR_WINNER = 20
@@ -66,8 +66,7 @@ class ABTester:
     def __init__(self, db_path: str = None, templates_dir: str = None):
         self.db_path = db_path or str(DB_PATH)
         self.templates_dir = Path(templates_dir) if templates_dir else TEMPLATES_DIR
-        self.db = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        self.db = get_connection(self.db_path)
         self._create_tables()
 
     def _create_tables(self):

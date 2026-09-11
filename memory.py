@@ -17,26 +17,13 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from db import DB_PATH, get_connection
+
 log = logging.getLogger("fixo.memory")
-
-DATA_DIR = Path(__file__).parent / "data"
-DB_PATH = DATA_DIR / "fixo.db"
-LEGACY_DB_PATH = DATA_DIR / "jarvis.db"
-
-if not DB_PATH.exists() and LEGACY_DB_PATH.exists():
-    try:
-        import shutil
-        shutil.copy2(LEGACY_DB_PATH, DB_PATH)
-    except Exception:
-        DB_PATH = LEGACY_DB_PATH
 
 
 def _get_db() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+    return get_connection(DB_PATH)
 
 
 def init_db():
@@ -224,6 +211,31 @@ def get_open_tasks(project: str = None) -> list[dict]:
         ).fetchall()
     conn.close()
     return [dict(r) for r in results]
+
+
+def get_goal_progress(project: str) -> dict:
+    """Phase 4.3b: open/total task counts for a project's goal tracking.
+
+    A 'goal' is the set of tasks carrying the project name; progress is the
+    done fraction. Returns {project, total, done, open, percent, next_due}.
+    """
+    conn = _get_db()
+    rows = conn.execute(
+        "SELECT status, due_date, title FROM tasks WHERE project LIKE ? "
+        "AND status != 'cancelled'",
+        (f"%{project}%",)
+    ).fetchall()
+    conn.close()
+    total = len(rows)
+    done = sum(1 for r in rows if r["status"] == "done")
+    open_rows = [r for r in rows if r["status"] in ("open", "in_progress")]
+    next_due = next((r["due_date"] for r in
+                     sorted(open_rows, key=lambda x: x["due_date"] or "9999")
+                     if r["due_date"]), None)
+    return {"project": project, "total": total, "done": done,
+            "open": len(open_rows),
+            "percent": round(100 * done / total) if total else 0,
+            "next_due": next_due}
 
 
 def get_tasks_for_date(date_str: str) -> list[dict]:

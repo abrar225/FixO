@@ -13,7 +13,7 @@ export interface ChatMessage {
   id: string;
   session_id?: string;
   timestamp: string;
-  role: "user" | "jarvis";
+  role: "user" | "jarvis" | "fixo";
   text: string;
   action?: { action: string; target?: string } | null;
   model?: string;
@@ -99,7 +99,7 @@ export function initChatPanel(onSendMessage?: (text: string) => void) {
         <div class="chat-messages" id="chat-messages">
           <div class="chat-empty" id="chat-empty">
             <div class="chat-empty-icon">⚡</div>
-            <h3>J.A.R.V.I.S. Ready</h3>
+            <h3>FixO Ready</h3>
             <p>Speak or type to generate code, plan trips, run deep research, or control macOS.</p>
           </div>
         </div>
@@ -341,8 +341,15 @@ export function toggleSidebar(forceState?: boolean) {
 }
 
 export function addChatMessage(msg: ChatMessage) {
-  // Prevent duplicate by id
-  if (!messages.some((m) => m.id === msg.id)) {
+  if (!msg.id) {
+    msg.id = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+  const lastMsg = messages[messages.length - 1];
+  const isDuplicate =
+    messages.some((m) => m.id === msg.id) ||
+    (lastMsg && lastMsg.role === msg.role && lastMsg.text.trim() === msg.text.trim());
+
+  if (!isDuplicate) {
     messages.push(msg);
     renderMessages();
     fetchSessionsList();
@@ -376,8 +383,30 @@ export function renderMessages() {
       const latencyBadge = msg.latency_ms
         ? `<span class="chat-latency">${msg.latency_ms.toFixed(0)}ms</span>`
         : "";
+      function getModelBadgeClass(m: string): string {
+        if (m.includes("openai/") || m.includes("gpt") || m.includes("omni")) return "badge-omni";
+        if (m.includes("llama3.1") || m.includes("llama3") || m.includes("llama-3.1")) return "badge-local";
+        if (m.includes("deepseek")) return "badge-deepseek";
+        if (m.includes("gemini")) return "badge-gemini";
+        if (m.includes("groq")) return "badge-groq";
+        if (m.includes("qwen")) return "badge-local";
+        return "badge-default";
+      }
+      function getModelLabel(m: string): string {
+        if (m.startsWith("omni/") || m.includes("openai/")) {
+          const raw = m.replace("omni/", "").replace("openai/", "").replace("gemini/", "");
+          const clean = raw.split("-202")[0]; // strip date suffixes like -2024-11-20
+          return `☁ omni · ${clean}`;
+        }
+        const name = m.replace("ollama/", "").replace("groq/", "").replace("gemini/", "");
+        const short = name.split(":")[0].split("/").pop() || name;
+        if (m.startsWith("ollama/")) return `⚡ local · ${short}`;
+        if (m.startsWith("gemini/")) return `✦ gemini · ${short.replace("gemini-", "")}`;
+        if (m.startsWith("groq/")) return `⚡ groq · ${short}`;
+        return short;
+      }
       const modelBadge = msg.model
-        ? `<span class="chat-model">${escapeHtml(msg.model.replace("ollama/", ""))}</span>`
+        ? `<span class="chat-model ${getModelBadgeClass(msg.model)}">${getModelLabel(msg.model)}</span>`
         : "";
 
       const formattedContent = isUser ? escapeHtml(msg.text) : formatChatMarkdown(msg.text, () => ++codeCounter);
@@ -386,7 +415,7 @@ export function renderMessages() {
         <div class="chat-bubble-row ${isUser ? "row-user" : "row-jarvis"}">
           <div class="chat-bubble ${isUser ? "bubble-user" : "bubble-jarvis"}">
             <div class="chat-bubble-header">
-              <span class="chat-sender">${isUser ? "Sir" : "J.A.R.V.I.S."}</span>
+              <span class="chat-sender">${isUser ? "Sir" : "FixO"}</span>
               <span class="chat-time">${msg.timestamp || ""}</span>
             </div>
             <div class="chat-bubble-body markdown-body">${formattedContent}</div>

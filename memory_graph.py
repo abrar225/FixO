@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import time
 import uuid
 from datetime import datetime
@@ -24,19 +23,11 @@ try:
 except ImportError:
     nx = None
 
+from db import DB_PATH, get_connection
+
 log = logging.getLogger("fixo.memory_graph")
 
 DATA_DIR = Path(__file__).parent / "data"
-DB_PATH = DATA_DIR / "fixo.db"
-LEGACY_DB_PATH = DATA_DIR / "jarvis.db"
-
-if not DB_PATH.exists() and LEGACY_DB_PATH.exists():
-    try:
-        import shutil
-        shutil.copy2(LEGACY_DB_PATH, DB_PATH)
-    except Exception:
-        DB_PATH = LEGACY_DB_PATH
-
 GRAPH_JSON_PATH = DATA_DIR / "knowledge_graph.json"
 GRAPHIFY_DIR = Path(__file__).parent / "graphify-out"
 
@@ -45,11 +36,7 @@ _in_memory_graph: Any = None
 
 
 def _get_db() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+    return get_connection(DB_PATH)
 
 
 def init_graph_db():

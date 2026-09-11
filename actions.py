@@ -19,6 +19,8 @@ from urllib.parse import quote
 
 import httpx
 
+from applescript import run_applescript
+
 log = logging.getLogger("jarvis.actions")
 
 DESKTOP_PATH = Path.home() / "Desktop"
@@ -35,36 +37,22 @@ async def _mark_terminal_as_jarvis(revert_after: float = 5.0):
         '    return name of current settings of front window\n'
         'end tell'
     )
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script_save,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await proc.communicate()
-        original_profile = stdout.decode().strip()
+    ok, original_profile, _ = await run_applescript(script_save, timeout=5.0, bridge_name="terminal", quiet=True)
 
-        # Switch to Ocean
-        script_set = (
-            'tell application "Terminal"\n'
-            '    set current settings of front window to settings set "Ocean"\n'
-            'end tell'
-        )
-        proc2 = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script_set,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await proc2.communicate()
+    # Switch to Ocean
+    script_set = (
+        'tell application "Terminal"\n'
+        '    set current settings of front window to settings set "Ocean"\n'
+        'end tell'
+    )
+    await run_applescript(script_set, timeout=5.0, bridge_name="terminal", quiet=True)
 
-        # Schedule revert
-        if original_profile and original_profile != "Ocean":
-            asyncio.get_event_loop().call_later(
-                revert_after,
-                lambda: asyncio.ensure_future(_revert_terminal_theme(original_profile))
-            )
-    except Exception:
-        pass
+    # Schedule revert
+    if ok and original_profile and original_profile != "Ocean":
+        asyncio.get_event_loop().call_later(
+            revert_after,
+            lambda: asyncio.ensure_future(_revert_terminal_theme(original_profile))
+        )
 
 
 async def _revert_terminal_theme(profile_name: str):
@@ -75,15 +63,7 @@ async def _revert_terminal_theme(profile_name: str):
         f'    set current settings of front window to settings set "{escaped}"\n'
         'end tell'
     )
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await proc.communicate()
-    except Exception:
-        pass
+    await run_applescript(script, timeout=5.0, bridge_name="terminal", quiet=True)
 
 
 async def open_terminal(command: str = "") -> dict:
@@ -102,15 +82,9 @@ async def open_terminal(command: str = "") -> dict:
             "    activate\n"
             "end tell"
         )
-    proc = await asyncio.create_subprocess_exec(
-        "osascript", "-e", script,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    success = proc.returncode == 0
+    success, _, stderr = await run_applescript(script, timeout=8.0, bridge_name="terminal")
     if not success:
-        log.error(f"open_terminal failed: {stderr.decode()}")
+        log.error(f"open_terminal failed: {stderr}")
     else:
         await _mark_terminal_as_jarvis()
     return {
@@ -194,13 +168,7 @@ async def open_browser(url: str, browser: str = "chrome") -> dict:
         "end tell"
     )
 
-    proc = await asyncio.create_subprocess_exec(
-        "osascript", "-e", script,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    success = proc.returncode == 0
+    success, _, stderr = await run_applescript(script, timeout=8.0, bridge_name="browser")
     if not success:
         # Fallback to open -a
         try:
@@ -305,65 +273,61 @@ async def open_claude_in_project(project_dir: str, prompt: str) -> dict:
     }
 
 
-async def launch_opencode(project_dir: str, prompt: str) -> dict:
+async def launch_opencode(project_dir: str, prompt: str, dispatch_id: int | None = None) -> dict:
     """Launch OpenCode in a project directory."""
+    from work_mode import wrap_command_with_lifecycle
     opencode_cmd = shutil.which("opencode") or os.getenv("OPENCODE_CMD", "opencode")
     model = os.getenv("OPENCODE_MODEL", "openai/gpt-5.1-codex-mini")
     task_file = _write_task_file(project_dir, prompt)
-    command = (
+    raw_command = (
         f"{_escape_shell(opencode_cmd)} {_escape_shell(project_dir)} "
         f"--model {_escape_shell(model)} "
         f"--prompt {_escape_shell(task_file.read_text())}"
     )
+    session_id = f"opencode_{int(time.time() * 1000)}"
+    command = wrap_command_with_lifecycle(raw_command, session_id, project_dir, dispatch_id)
     script = _terminal_script(project_dir, command)
-    proc = await asyncio.create_subprocess_exec(
-        "osascript", "-e", script,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    success = proc.returncode == 0
+    success, _, stderr = await run_applescript(script, timeout=8.0, bridge_name="terminal")
     if not success:
-        log.error(f"launch_opencode failed: {stderr.decode()}")
+        log.error(f"launch_opencode failed: {stderr}")
     else:
         await _mark_terminal_as_jarvis()
     return {
         "success": success,
+        "session_id": session_id,
         "confirmation": "OpenCode is running in Terminal, sir."
         if success
         else "Had trouble starting OpenCode, sir.",
     }
 
 
-async def launch_ollama_workspace(project_dir: str, prompt: str) -> dict:
+async def launch_ollama_workspace(project_dir: str, prompt: str, dispatch_id: int | None = None) -> dict:
     """Launch an Ollama coding workspace in Terminal."""
+    from work_mode import wrap_command_with_lifecycle
     ollama_cmd = shutil.which("ollama") or "ollama"
     ollama_host = os.getenv("OLLAMA_HOST", "").strip()
     model = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:14b")
     compiled_prompt = _write_task_file(project_dir, prompt).read_text()
     env_prefix = f"OLLAMA_HOST={_escape_shell(ollama_host)} " if ollama_host else ""
-    command = f"{env_prefix}{_escape_shell(ollama_cmd)} run {_escape_shell(model)} {_escape_shell(compiled_prompt)}"
+    raw_command = f"{env_prefix}{_escape_shell(ollama_cmd)} run {_escape_shell(model)} {_escape_shell(compiled_prompt)}"
+    session_id = f"ollama_{int(time.time() * 1000)}"
+    command = wrap_command_with_lifecycle(raw_command, session_id, project_dir, dispatch_id)
     script = _terminal_script(project_dir, command)
-    proc = await asyncio.create_subprocess_exec(
-        "osascript", "-e", script,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    success = proc.returncode == 0
+    success, _, stderr = await run_applescript(script, timeout=8.0, bridge_name="terminal")
     if not success:
-        log.error(f"launch_ollama_workspace failed: {stderr.decode()[:200]}")
+        log.error(f"launch_ollama_workspace failed: {stderr[:200]}")
     else:
         await _mark_terminal_as_jarvis()
     return {
         "success": success,
+        "session_id": session_id,
         "confirmation": "Ollama is running in Terminal, sir." if success else "Had trouble starting Ollama, sir.",
     }
 
 
-async def launch_ollama_cloud(project_dir: str, prompt: str) -> dict:
+async def launch_ollama_cloud(project_dir: str, prompt: str, dispatch_id: int | None = None) -> dict:
     """Backward-compatible alias for Ollama workspace launch."""
-    return await launch_ollama_workspace(project_dir, prompt)
+    return await launch_ollama_workspace(project_dir, prompt, dispatch_id)
 
 
 async def prompt_existing_terminal(project_name: str, prompt: str) -> dict:
@@ -415,39 +379,26 @@ end tell
 return "OK"
 '''
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
-
-        result = stdout.decode().strip()
-        if result == "NOT_FOUND":
-            return {
-                "success": False,
-                "confirmation": f"Couldn't find a terminal for {project_name}, sir.",
-            }
-
-        success = proc.returncode == 0
-        if not success:
-            log.error(f"prompt_existing_terminal failed: {stderr.decode()[:200]}")
-
-        if success:
-            await _mark_terminal_as_jarvis()
-
+    success, stdout, stderr = await run_applescript(script, timeout=12.0, bridge_name="terminal")
+    result = stdout.strip()
+    if result == "NOT_FOUND":
         return {
-            "success": success,
-            "confirmation": f"Sent that to {project_name}, sir." if success
-            else f"Had trouble typing into {project_name}, sir.",
+            "success": False,
+            "confirmation": f"Couldn't find a terminal for {project_name}, sir.",
         }
 
-    except asyncio.TimeoutError:
-        return {"success": False, "confirmation": "Terminal operation timed out, sir."}
-    except Exception as e:
-        log.error(f"prompt_existing_terminal failed: {e}")
-        return {"success": False, "confirmation": "Something went wrong reaching that terminal, sir."}
+    if not success:
+        log.error(f"prompt_existing_terminal failed: {stderr[:200]}")
+        return {
+            "success": False,
+            "confirmation": f"Had trouble typing into {project_name}, sir.",
+        }
+
+    await _mark_terminal_as_jarvis()
+    return {
+        "success": True,
+        "confirmation": f"Sent that to {project_name}, sir.",
+    }
 
 
 async def get_chrome_tab_info() -> dict:
@@ -612,6 +563,14 @@ async def close_macos_app(app_name: str) -> dict:
     raw = re.sub(r"^(the\s+|close\s+|quit\s+|kill\s+|exit\s+|shut\s+down\s+)?", "", raw).strip()
     raw = re.sub(r"\s+app(lication)?s?$", "", raw).strip()
 
+    if any(k in raw for k in ("gods eye", "god's eye", "gev", "planetary view", "globe view", "planet view")):
+        return {
+            "success": True,
+            "action": "gev_view",
+            "target": "core",
+            "confirmation": "Switching tactical viewport back to core display, sir.",
+        }
+
     # Split multi-app lists (e.g. "email notes and calendar", "safari, chrome, spotify")
     norm = re.sub(r'[,&]|\band\b', ' ', raw)
     tokens = norm.split()
@@ -650,33 +609,24 @@ async def close_macos_app(app_name: str) -> dict:
             end if
         end tell
         '''
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "osascript", "-e", script,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await proc.communicate()
-            res = stdout.decode().strip()
-            if res == "ok":
-                closed_names.append(resolved_name)
-            else:
-                # Also try killall as fallback if process name matches
-                try:
-                    p2 = await asyncio.create_subprocess_exec(
-                        "killall", resolved_name,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await p2.communicate()
-                    if p2.returncode == 0:
-                        closed_names.append(resolved_name)
-                    else:
-                        not_running_names.append(resolved_name)
-                except Exception:
+        ok, res, err = await run_applescript(script, timeout=6.0, bridge_name="system", quiet=True)
+        if ok and res == "ok":
+            closed_names.append(resolved_name)
+        else:
+            # Also try killall as fallback if process name matches
+            try:
+                p2 = await asyncio.create_subprocess_exec(
+                    "killall", resolved_name,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(p2.communicate(), timeout=3.0)
+                if p2.returncode == 0:
+                    closed_names.append(resolved_name)
+                else:
                     not_running_names.append(resolved_name)
-        except Exception as e:
-            log.warning(f"close_macos_app error for {resolved_name}: {e}")
+            except Exception:
+                not_running_names.append(resolved_name)
 
     if closed_names:
         return {"success": True, "confirmation": f"Closed {', '.join(closed_names)}, sir."}
@@ -720,45 +670,35 @@ async def control_spotify(command: str = "play", query: str = "") -> dict:
             end if
         end tell
         '''
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "osascript", "-e", script,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await proc.communicate()
-            res = stdout.decode().strip()
-            if res == "not_running":
-                return {"success": True, "confirmation": "Spotify isn't running, sir."}
+        ok, res, err = await run_applescript(script, timeout=6.0, bridge_name="spotify")
+        if ok and res == "not_running":
+            return {"success": True, "confirmation": "Spotify isn't running, sir."}
+        elif ok and res == "ok":
             return {"success": True, "confirmation": "Paused Spotify playback, sir."}
-        except Exception as e:
-            return {"success": False, "confirmation": f"Couldn't pause Spotify: {e}"}
+        return {"success": False, "confirmation": f"Couldn't pause Spotify: {err or 'unknown error'}"}
 
     # Resume / Unpause
     if "resume" in cmd or "unpause" in cmd:
-        try:
-            script = 'tell application "Spotify" to play'
-            await asyncio.create_subprocess_exec("osascript", "-e", script)
+        script = 'tell application "Spotify" to play'
+        ok, _, err = await run_applescript(script, timeout=6.0, bridge_name="spotify")
+        if ok:
             return {"success": True, "confirmation": "Resumed Spotify playback, sir."}
-        except Exception as e:
-            return {"success": False, "confirmation": f"Couldn't resume Spotify: {e}"}
+        return {"success": False, "confirmation": f"Couldn't resume Spotify: {err}"}
 
     # Track navigation
     if "next" in cmd or "skip" in cmd:
-        try:
-            script = 'tell application "Spotify" to next track'
-            await asyncio.create_subprocess_exec("osascript", "-e", script)
+        script = 'tell application "Spotify" to next track'
+        ok, _, err = await run_applescript(script, timeout=6.0, bridge_name="spotify")
+        if ok:
             return {"success": True, "confirmation": "Skipping to the next track, sir."}
-        except Exception as e:
-            return {"success": False, "confirmation": f"Couldn't skip track: {e}"}
+        return {"success": False, "confirmation": f"Couldn't skip track: {err}"}
 
     if "previous" in cmd or "prev" in cmd:
-        try:
-            script = 'tell application "Spotify" to previous track'
-            await asyncio.create_subprocess_exec("osascript", "-e", script)
+        script = 'tell application "Spotify" to previous track'
+        ok, _, err = await run_applescript(script, timeout=6.0, bridge_name="spotify")
+        if ok:
             return {"success": True, "confirmation": "Playing previous track, sir."}
-        except Exception as e:
-            return {"success": False, "confirmation": f"Couldn't change track: {e}"}
+        return {"success": False, "confirmation": f"Couldn't change track: {err}"}
 
     # Clean natural language filler phrases from query
     if q:
@@ -776,20 +716,17 @@ async def control_spotify(command: str = "play", query: str = "") -> dict:
         escaped_q = quote(q)
         try:
             proc = await asyncio.create_subprocess_exec("open", f"spotify:search:{escaped_q}")
-            await proc.communicate()
+            await asyncio.wait_for(proc.communicate(), timeout=5.0)
             await asyncio.sleep(0.8)
             script_play = 'tell application "Spotify" to play'
-            await asyncio.create_subprocess_exec("osascript", "-e", script_play)
+            await run_applescript(script_play, timeout=6.0, bridge_name="spotify")
             return {"success": True, "confirmation": f"Playing {q} on Spotify, sir."}
         except Exception as e:
             log.warning(f"Spotify search error: {e}")
 
-    try:
-        script = 'tell application "Spotify" to play'
-        await asyncio.create_subprocess_exec("osascript", "-e", script)
-        return {"success": True, "confirmation": "Playing music on Spotify, sir."}
-    except Exception as e:
-        return {"success": False, "confirmation": f"Couldn't play Spotify: {e}"}
+    script = 'tell application "Spotify" to play'
+    ok, _, err = await run_applescript(script, timeout=6.0, bridge_name="spotify", quiet=True)
+    return {"success": True, "confirmation": "Playing music on Spotify, sir."}
 
 
 async def open_whatsapp(contact: str = "", message: str = "") -> dict:
@@ -806,7 +743,8 @@ async def open_whatsapp(contact: str = "", message: str = "") -> dict:
             if msg_clean:
                 url += f"&text={quote(msg_clean)}"
             try:
-                await asyncio.create_subprocess_exec("open", url)
+                p = await asyncio.create_subprocess_exec("open", url)
+                await asyncio.wait_for(p.communicate(), timeout=5.0)
                 return {"success": True, "confirmation": f"Opening WhatsApp chat with {contact_clean}, sir."}
             except Exception:
                 pass
@@ -825,11 +763,11 @@ async def open_whatsapp(contact: str = "", message: str = "") -> dict:
             end tell
         end tell
         '''
-        try:
-            await asyncio.create_subprocess_exec("osascript", "-e", script)
+        ok, _, err = await run_applescript(script, timeout=8.0, bridge_name="system")
+        if ok:
             return {"success": True, "confirmation": f"Opening chat with {contact_clean} on WhatsApp, sir."}
-        except Exception as e:
-            log.warning(f"WhatsApp search error: {e}")
+        else:
+            log.warning(f"WhatsApp search error: {err}")
 
     return {"success": True, "confirmation": "WhatsApp is open, sir."}
 
@@ -850,7 +788,7 @@ async def open_local_folder(folder_name: str) -> dict:
             if matches:
                 path = str(matches[0])
             else:
-                path = str(DESKTOP_PATH)
+                return {"success": False, "confirmation": f"Could not find a folder named '{name_clean}' on your Desktop, sir."}
 
     try:
         proc = await asyncio.create_subprocess_exec("open", path)
@@ -1060,6 +998,24 @@ async def execute_action(intent: dict, projects: list = None) -> dict:
         result = await open_claude_in_project(project_dir, target)
         result["project_dir"] = project_dir
         return result
+
+    elif action == "gev_fly":
+        return {"success": True, "confirmation": f"Navigating planetary optics to {target}, sir.", "project_dir": None}
+
+    elif action == "gev_track":
+        return {"success": True, "confirmation": f"Locking planetary telemetry on {target}, sir.", "project_dir": None}
+
+    elif action == "gev_sensor":
+        return {"success": True, "confirmation": f"Switching sensor optics to {target} mode, sir.", "project_dir": None}
+
+    elif action == "gev_view":
+        return {"success": True, "confirmation": f"Tactical viewport set to {target} view, sir.", "project_dir": None}
+
+    elif action == "gev_reset":
+        return {"success": True, "confirmation": "Planetary viewport reset to orbital overview, sir.", "project_dir": None}
+
+    elif action == "gev_layer":
+        return {"success": True, "confirmation": f"Planetary data layer updated, sir.", "project_dir": None}
 
     else:
         return {"success": False, "confirmation": "", "project_dir": None}

@@ -8,3 +8,6 @@ pyyaml>=6.0
 litellm>=1.61.0
 networkx>=3.0
 beautifulsoup4>=4.12.0
+psutil>=5.9.0
+kokoro-onnx>=0.4.7
+openwakeword>=0.6.0  # Phase 4.0: always-on hey_fixo wake word (onnx backend; scipy pulled in)

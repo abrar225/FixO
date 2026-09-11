@@ -278,6 +278,68 @@ def test_fixo_wake_and_pause_detection():
     assert act["target"] == "pause"
 
 
+@pytest.mark.asyncio
+async def test_applescript_timeout_handling(monkeypatch):
+    import asyncio
+    from applescript import run_applescript, circuit_breaker
+
+    circuit_breaker.reset("test_bridge")
+
+    async def mock_wait_for(coro, timeout):
+        try:
+            coro.close()
+        except Exception:
+            pass
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(asyncio, "wait_for", mock_wait_for)
+
+    ok, stdout, stderr = await run_applescript('return "hello"', timeout=1.0, bridge_name="test_bridge", quiet=True)
+    assert ok is False
+    assert "timed out" in stderr.lower()
+    assert circuit_breaker.get_status("test_bridge")["consecutive_timeouts"] == 1
 
 
+@pytest.mark.asyncio
+async def test_applescript_circuit_breaker_trip(monkeypatch):
+    import asyncio
+    from applescript import run_applescript, circuit_breaker
 
+    circuit_breaker.reset("trip_bridge")
+
+    async def mock_wait_for(coro, timeout):
+        try:
+            coro.close()
+        except Exception:
+            pass
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(asyncio, "wait_for", mock_wait_for)
+
+    # Trip the circuit breaker by timing out 3 times
+    for _ in range(3):
+        await run_applescript('return "hello"', timeout=1.0, bridge_name="trip_bridge", quiet=True)
+
+    status = circuit_breaker.get_status("trip_bridge")
+    assert status["status"] == "NEEDS_PERMISSION"
+    assert circuit_breaker.is_available("trip_bridge") is False
+
+    # Next call should be intercepted by open circuit breaker immediately
+    ok, stdout, stderr = await run_applescript('return "hello"', timeout=1.0, bridge_name="trip_bridge", quiet=True)
+    assert ok is False
+    assert "circuit breaker is open" in stderr.lower()
+
+    # Reset
+    circuit_breaker.reset("trip_bridge")
+    assert circuit_breaker.is_available("trip_bridge") is True
+
+
+@pytest.mark.asyncio
+async def test_permission_preflight_checks():
+    from applescript import check_permissions_preflight
+    results = await check_permissions_preflight(timeout=1.0)
+    assert isinstance(results, dict)
+    for key in ("system", "calendar", "mail", "notes"):
+        assert key in results
+        assert "status" in results[key]
+        assert "name" in results[key]

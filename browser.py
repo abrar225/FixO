@@ -102,7 +102,38 @@ class JarvisBrowser:
         """Search DuckDuckGo and return top results with fast HTTP fallback."""
         results = []
 
-        # 1. Try via Playwright
+        # 1. Fast, lightweight HTTP search (sub-second, 0 MB GPU RAM)
+        try:
+            import httpx
+            from bs4 import BeautifulSoup
+            headers = {"User-Agent": USER_AGENT}
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                resp = await client.get(f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}", headers=headers)
+                if resp.status_code == 200:
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    items = soup.select(".result")
+                    for item in items[:6]:
+                        a_tag = item.select_one(".result__title a") or item.select_one(".result__a")
+                        snip_tag = item.select_one(".result__snippet")
+                        if a_tag and a_tag.get_text():
+                            title = a_tag.get_text().strip()
+                            raw_href = a_tag.get("href", "")
+                            # Parse DDG redirect url
+                            if "uddg=" in raw_href:
+                                m_url = re.search(r'uddg=([^&]+)', raw_href)
+                                actual_url = urllib.parse.unquote(m_url.group(1)) if m_url else raw_href
+                            else:
+                                actual_url = raw_href
+                            snippet = snip_tag.get_text().strip() if snip_tag else ""
+                            if title and actual_url.startswith("http"):
+                                results.append(SearchResult(title=title, url=actual_url, snippet=snippet))
+                    if results:
+                        log.info(f"Fast HTTP search '{query}' returned {len(results)} results")
+                        return results
+        except Exception as err:
+            log.debug(f"Fast HTTP search failed ({err}), trying Playwright browser...")
+
+        # 2. Resilient Playwright fallback if HTTP returned empty
         try:
             page = await self._new_page()
             await page.goto(
@@ -131,39 +162,10 @@ class JarvisBrowser:
                     ))
 
             if results:
-                log.info(f"Playwright search '{query}' returned {len(results)} results")
+                log.info(f"Playwright fallback search '{query}' returned {len(results)} results")
                 return results
         except Exception as e:
-            log.debug(f"Playwright search error ({e}), trying fast HTTP fallback...")
-
-        # 2. Resilient HTTP fallback with BeautifulSoup
-        try:
-            import httpx
-            from bs4 import BeautifulSoup
-            headers = {"User-Agent": USER_AGENT}
-            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-                resp = await client.get(f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}", headers=headers)
-                if resp.status_code == 200:
-                    soup = BeautifulSoup(resp.text, "html.parser")
-                    items = soup.select(".result")
-                    for item in items[:6]:
-                        a_tag = item.select_one(".result__title a") or item.select_one(".result__a")
-                        snip_tag = item.select_one(".result__snippet")
-                        if a_tag and a_tag.get_text():
-                            title = a_tag.get_text().strip()
-                            raw_href = a_tag.get("href", "")
-                            # Parse DDG redirect url
-                            if "uddg=" in raw_href:
-                                m_url = re.search(r'uddg=([^&]+)', raw_href)
-                                actual_url = urllib.parse.unquote(m_url.group(1)) if m_url else raw_href
-                            else:
-                                actual_url = raw_href
-                            snippet = snip_tag.get_text().strip() if snip_tag else ""
-                            if title and actual_url.startswith("http"):
-                                results.append(SearchResult(title=title, url=actual_url, snippet=snippet))
-                    log.info(f"HTTP fallback search '{query}' returned {len(results)} results")
-        except Exception as err:
-            log.warning(f"HTTP search fallback failed: {err}")
+            log.warning(f"Playwright search error: {e}")
 
         return results
 

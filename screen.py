@@ -17,31 +17,28 @@ import tempfile
 import time
 from pathlib import Path
 
+from applescript import run_applescript
+
 log = logging.getLogger("jarvis.screen")
 
 
 async def get_active_windows() -> list[dict]:
-    """Get list of visible windows with app name, window title, and position.
-
-    Uses AppleScript + System Events to enumerate windows.
-    Returns list of {"app": str, "title": str, "frontmost": bool}.
-    """
-    # Use a simpler approach that's more permission-friendly
+    """Get list of currently open visible windows with app names and titles."""
     script = """
-set windowList to ""
 tell application "System Events"
-    set frontApp to name of first application process whose frontmost is true
-    set visibleApps to every application process whose visible is true
-    repeat with proc in visibleApps
-        set appName to name of proc
+    set windowList to ""
+    set procs to every process whose visible is true
+    repeat with p in procs
         try
-            set winCount to count of windows of proc
-            if winCount > 0 then
-                repeat with w in (windows of proc)
+            set pName to name of p
+            set isFront to frontmost of p
+            set pWins to every window of p
+            if (count of pWins) > 0 then
+                repeat with w in pWins
                     try
-                        set winTitle to name of w
-                        if winTitle is not "" and winTitle is not missing value then
-                            set windowList to windowList & appName & "|||" & winTitle & "|||" & (appName = frontApp) & linefeed
+                        set wTitle to name of w
+                        if wTitle is not "" then
+                            set windowList to windowList & pName & "|||" & wTitle & "|||" & (isFront as string) & linefeed
                         end if
                     end try
                 end repeat
@@ -51,35 +48,20 @@ tell application "System Events"
 end tell
 return windowList
 """
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5)
-
-        if proc.returncode != 0:
-            log.warning(f"get_active_windows failed: {stderr.decode()[:200]}")
-            return []
-
-        windows = []
-        for line in stdout.decode().strip().split("\n"):
-            parts = line.strip().split("|||")
-            if len(parts) >= 3:
-                windows.append({
-                    "app": parts[0].strip(),
-                    "title": parts[1].strip(),
-                    "frontmost": parts[2].strip().lower() == "true",
-                })
-        return windows
-
-    except asyncio.TimeoutError:
-        log.warning("get_active_windows timed out")
+    ok, stdout, stderr = await run_applescript(script, timeout=5.0, bridge_name="system")
+    if not ok or not stdout:
         return []
-    except Exception as e:
-        log.warning(f"get_active_windows error: {e}")
-        return []
+
+    windows = []
+    for line in stdout.strip().split("\n"):
+        parts = line.strip().split("|||")
+        if len(parts) >= 3:
+            windows.append({
+                "app": parts[0].strip(),
+                "title": parts[1].strip(),
+                "frontmost": parts[2].strip().lower() == "true",
+            })
+    return windows
 
 
 async def get_running_apps() -> list[str]:
@@ -94,19 +76,10 @@ tell application "System Events"
     return output
 end tell
 """
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-        if proc.returncode == 0:
-            return [a.strip() for a in stdout.decode().strip().split("\n") if a.strip()]
-        return []
-    except Exception as e:
-        log.warning(f"get_running_apps error: {e}")
-        return []
+    ok, stdout, _ = await run_applescript(script, timeout=5.0, bridge_name="system")
+    if ok and stdout:
+        return [a.strip() for a in stdout.strip().split("\n") if a.strip()]
+    return []
 
 
 async def take_screenshot(display_only: bool = True) -> str | None:

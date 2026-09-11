@@ -13,32 +13,21 @@ import logging
 log = logging.getLogger("jarvis.notes")
 
 
-async def _run_notes_script(script: str, timeout: float = 10, quiet: bool = False) -> str:
+from applescript import run_applescript
+
+
+async def _run_notes_script(script: str, timeout: float = 8.0, quiet: bool = False) -> str:
     """Run an AppleScript against Notes.app."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        if proc.returncode != 0:
-            if not quiet:
-                log.warning(f"Notes script failed: {stderr.decode()[:200]}")
-            return ""
-        return stdout.decode().strip()
-    except asyncio.TimeoutError:
-        if not quiet:
-            log.warning("Notes script timed out")
-        return ""
-    except Exception as e:
-        if not quiet:
-            log.warning(f"Notes script error: {e}")
-        return ""
+    ok, stdout, stderr = await run_applescript(
+        script, timeout=timeout, bridge_name="notes", quiet=quiet
+    )
+    return stdout if ok else ""
 
 
-async def get_recent_notes(count: int = 10, quiet: bool = False) -> list[dict]:
+async def get_recent_notes(count: int = 10, limit: int | None = None, quiet: bool = False) -> list[dict]:
     """Get most recent notes (title + creation date)."""
+    if limit is not None:
+        count = limit
     script = f'''
 tell application "Notes"
     set output to ""

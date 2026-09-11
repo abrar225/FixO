@@ -7,7 +7,6 @@ versions incorporating improvements.
 
 import json
 import logging
-import sqlite3
 from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from pathlib import Path
@@ -15,10 +14,11 @@ from typing import Optional
 
 import yaml
 
+from db import DB_PATH, get_connection
+
 log = logging.getLogger("jarvis.evolution")
 
 TEMPLATES_DIR = Path(__file__).parent / "templates" / "prompts"
-DB_PATH = Path(__file__).parent / "jarvis_data.db"
 
 # Common failure patterns and their fixes
 FAILURE_PATTERNS = {
@@ -84,8 +84,7 @@ class TemplateEvolver:
     def __init__(self, db_path: str = None, templates_dir: str = None):
         self.db_path = db_path or str(DB_PATH)
         self.templates_dir = Path(templates_dir) if templates_dir else TEMPLATES_DIR
-        self.db = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        self.db = get_connection(self.db_path)
 
     def analyze_failures(self, task_type: str) -> FailureAnalysis:
         """Analyze failed tasks to identify common issues and patterns."""

@@ -46,68 +46,61 @@ end tell
 '''
 
 
+from applescript import run_applescript
+
+
+async def _is_calendar_running() -> bool:
+    """Check if Calendar.app is currently running without launching it."""
+    check_script = 'tell application "System Events" to return (exists (processes where name is "Calendar"))'
+    ok, stdout, _ = await run_applescript(check_script, timeout=2.0, bridge_name="system", quiet=True)
+    return ok and stdout.strip().lower() == "true"
+
+
 async def _ensure_calendar_running():
     """No-op: do not auto-launch Calendar.app in background."""
     pass
 
 
-async def _fetch_calendar_events(cal_name: str, timeout: float = 12.0) -> list[dict]:
+async def _fetch_calendar_events(cal_name: str, timeout: float = 8.0) -> list[dict]:
     """Fetch all events from one calendar, filter to today in Python."""
+    if not await _is_calendar_running():
+        return []
     script = _BULK_SCRIPT.replace("{cal_name}", cal_name)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        if proc.returncode != 0:
-            return []
+    ok, stdout, stderr = await run_applescript(script, timeout=timeout, bridge_name="calendar", quiet=True)
+    if not ok or not stdout:
+        return []
 
-        raw = stdout.decode().strip()
-        if not raw:
-            return []
+    raw = stdout.strip()
 
-        # Parse and filter to today
-        now = datetime.now()
-        today_date = now.date()
-        events = []
+    # Parse and filter to today
+    now = datetime.now()
+    today_date = now.date()
+    events = []
 
-        for line in raw.split("\n"):
-            parts = line.strip().split("|||")
-            if len(parts) < 3:
-                continue
-            date_str = parts[0].strip()
-            title = parts[1].strip()
-            all_day = parts[2].strip().lower() == "true"
+    for line in raw.split("\n"):
+        parts = line.strip().split("|||")
+        if len(parts) < 3:
+            continue
+        date_str = parts[0].strip()
+        title = parts[1].strip()
+        all_day = parts[2].strip().lower() == "true"
 
-            # Parse AppleScript date: "Wednesday, March 18, 2026 at 2:00:00 PM"
-            try:
-                parsed = _parse_applescript_date(date_str)
-                if parsed and parsed.date() == today_date:
-                    time_str = "ALL_DAY" if all_day else parsed.strftime("%-I:%M %p")
-                    events.append({
-                        "calendar": cal_name,
-                        "title": title,
-                        "start": time_str,
-                        "start_dt": parsed,
-                        "all_day": all_day,
-                    })
-            except Exception:
-                continue
-
-        return events
-
-    except asyncio.TimeoutError:
+        # Parse AppleScript date: "Wednesday, March 18, 2026 at 2:00:00 PM"
         try:
-            proc.kill()
+            parsed = _parse_applescript_date(date_str)
+            if parsed and parsed.date() == today_date:
+                time_str = "ALL_DAY" if all_day else parsed.strftime("%-I:%M %p")
+                events.append({
+                    "calendar": cal_name,
+                    "title": title,
+                    "start": time_str,
+                    "start_dt": parsed,
+                    "all_day": all_day,
+                })
         except Exception:
-            pass
-        log.debug(f"Calendar {cal_name} timed out")
-        return []
-    except Exception as e:
-        log.debug(f"Calendar {cal_name} error: {e}")
-        return []
+            continue
+
+    return events
 
 
 def _parse_applescript_date(s: str) -> datetime | None:
@@ -196,19 +189,17 @@ async def get_next_event() -> dict | None:
 
 async def get_calendar_names() -> list[str]:
     """Get list of all calendar names."""
+    if not await _is_calendar_running():
+        return []
     await _ensure_calendar_running()
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e",
-            'tell application "Calendar" to return name of every calendar',
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-        if proc.returncode == 0:
-            return [c.strip() for c in stdout.decode().strip().split(",") if c.strip()]
-    except Exception:
-        pass
+    ok, stdout, _ = await run_applescript(
+        'tell application "Calendar" to return name of every calendar',
+        timeout=5.0,
+        bridge_name="calendar",
+        quiet=True,
+    )
+    if ok and stdout:
+        return [c.strip() for c in stdout.split(",") if c.strip()]
     return []
 
 
@@ -279,7 +270,7 @@ async def create_calendar_event(title: str, time_str: str = "", duration_minutes
             target_minute = m_min
 
     clean_title = title.replace('"', '\\"').strip()
-    clean_desc = description.replace('"', '\\"').strip() if description else "Scheduled by JARVIS"
+    clean_desc = description.replace('"', '\\"').strip() if description else "Scheduled by FixO"
 
     script = f'''
     tell application "Calendar"
@@ -294,20 +285,12 @@ async def create_calendar_event(title: str, time_str: str = "", duration_minutes
         end tell
     end tell
     '''
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "osascript", "-e", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
-        if proc.returncode == 0 and "ok" in stdout.decode():
-            global _cache_time
-            _cache_time = 0
-            time_display = f"{target_hour % 12 or 12}:{target_minute:02d} {'PM' if target_hour >= 12 else 'AM'}"
-            return {"success": True, "confirmation": f"Scheduled '{title}' for {time_display} today, sir."}
-    except Exception as e:
-        log.warning(f"Failed to create calendar event: {e}")
+    ok, stdout, stderr = await run_applescript(script, timeout=8.0, bridge_name="calendar")
+    if ok and "ok" in stdout:
+        global _cache_time
+        _cache_time = 0
+        time_display = f"{target_hour % 12 or 12}:{target_minute:02d} {'PM' if target_hour >= 12 else 'AM'}"
+        return {"success": True, "confirmation": f"Scheduled '{title}' for {time_display} today, sir."}
 
     return {"success": False, "confirmation": "I couldn't create the calendar event, sir."}
 
