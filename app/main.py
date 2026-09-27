@@ -1,0 +1,331 @@
+"""
+FixO Native — Core FastAPI Application & Native Daemon Entrypoint.
+
+Exposes:
+1. /api/health, /api/status, and REST endpoints
+2. Native IPC Unix domain socket (/tmp/fixo_native.sock) for the Swift menu bar and screen perimeter glow
+3. /ws/voice WebSocket for streaming audio and chat compatibility
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from app.core.config import settings
+from app.core.security import CommandFirewall
+from app.core.hybrid_brain import HybridBrain
+from app.db.connection import get_connection
+from app.audio.tts_worker import synthesize_speech
+from app.tools.terminal import HeadlessTerminalSession
+from app.tools.applescript import safe_osascript
+from gev_bridge import (
+    handle_inbound as gev_inbound,
+    run_tags as gev_run_tags,
+    strip_tags as gev_strip_tags,
+    legacy_prompt_block as gev_prompt_block,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
+log = logging.getLogger("fixo.native")
+
+# Native IPC Socket Path
+IPC_SOCKET_PATH = settings.native_ipc_socket
+brain = HybridBrain()
+
+
+class ChatRequest(BaseModel):
+    message: str
+    context: Optional[dict] = None
+
+
+class CommandRequest(BaseModel):
+    command: str
+    working_dir: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Native IPC Server (Communicates with Swift Menu Bar & Screen Glow)
+# ---------------------------------------------------------------------------
+
+class NativeIPCServer:
+    """Unix Domain Socket server coordinating with FixONative Swift process."""
+
+    def __init__(self, socket_path: str = IPC_SOCKET_PATH):
+        self.socket_path = socket_path
+        self.server: Optional[asyncio.Server] = None
+        self.connected_clients = set()
+        self.screen_glow_active = False
+
+    async def start(self):
+        if os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+
+        self.server = await asyncio.start_unix_server(
+            self._handle_client,
+            path=self.socket_path,
+        )
+        log.info(f"⚡ Native IPC Socket listening at {self.socket_path}")
+
+    async def stop(self):
+        if self.server:
+            self.server.close()
+            await self.server.wait_closed()
+        if os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.connected_clients.add(writer)
+        log.info("FixONative Swift client connected to IPC socket.")
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                try:
+                    payload = json.loads(line.decode("utf-8"))
+                    cmd = payload.get("cmd")
+                    if cmd == "wake":
+                        log.info("Wake received from native client. Activating glow.")
+                        await self.broadcast({"event": "glow", "active": True})
+                    elif cmd == "sleep":
+                        log.info("Sleep received from native client. Deactivating glow.")
+                        await self.broadcast({"event": "glow", "active": False})
+                    elif cmd == "ping":
+                        writer.write(b'{"status": "pong"}\n')
+                        await writer.drain()
+                except json.JSONDecodeError:
+                    pass
+        except Exception as e:
+            log.warning(f"Native IPC client error: {e}")
+        finally:
+            self.connected_clients.discard(writer)
+            writer.close()
+            await writer.wait_closed()
+
+    async def broadcast(self, data: dict):
+        msg = (json.dumps(data) + "\n").encode("utf-8")
+        for writer in list(self.connected_clients):
+            try:
+                writer.write(msg)
+                await writer.drain()
+            except Exception:
+                self.connected_clients.discard(writer)
+
+    async def set_screen_glow(self, active: bool):
+        self.screen_glow_active = active
+        await self.broadcast({"event": "glow", "active": active})
+
+
+ipc_server = NativeIPCServer()
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Lifespan & Application
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    # Ensure canonical database is primed
+    conn = get_connection()
+    conn.close()
+
+    try:
+        await ipc_server.start()
+    except Exception as e:
+        log.warning(f"Could not start native IPC server: {e}")
+
+    yield
+
+    # Shutdown
+    try:
+        await ipc_server.stop()
+    except Exception:
+        pass
+
+
+app = FastAPI(title="FixO Native", version="2.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# REST Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "mode": "native",
+        "database": "wal",
+        "screen_glow_active": ipc_server.screen_glow_active,
+    }
+
+
+@app.get("/api/status")
+async def status():
+    return {
+        "status": "running",
+        "primary_model": brain.select_model(),
+        "use_omniroute": settings.use_omniroute,
+        "use_local_brain": settings.use_local_brain,
+        "ipc_socket": settings.native_ipc_socket,
+        "ipc_clients": len(ipc_server.connected_clients),
+    }
+
+
+@app.post("/api/terminal")
+async def run_terminal(req: CommandRequest):
+    allowed, reason = CommandFirewall.evaluate_command(req.command)
+    if not allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Command rejected by security firewall: {reason}",
+        )
+
+    session = HeadlessTerminalSession(session_id="api", working_dir=req.working_dir)
+    ret_code, output = await session.execute_collect(req.command, timeout=30.0)
+    return {"command": req.command, "returncode": ret_code, "output": output}
+
+
+@app.post("/api/glow")
+async def trigger_glow(active: bool):
+    await ipc_server.set_screen_glow(active)
+    return {"glow_active": active}
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Voice Endpoint (Backwards-Compatible)
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws/voice")
+async def voice_endpoint(ws: WebSocket):
+    await ws.accept()
+    log.info("WebSocket /ws/voice client connected.")
+
+    # Send initial status
+    await ws.send_json({"type": "stt_mode", "mode": "native", "locale": "en-GB"})
+    await ws.send_json({"type": "status", "state": "idle"})
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if "bytes" in msg and msg["bytes"]:
+                # Native binary PCM frame intake
+                continue
+
+            if "text" in msg and msg["text"]:
+                data = json.loads(msg["text"])
+                msg_type = data.get("type")
+
+                # God's Eye View frames: command results, suggestion requests,
+                # and chip taps. Same handler as the legacy backend, so the
+                # globe protocol exists in exactly one place.
+                async def _speak(text: str) -> None:
+                    # On screen immediately, then spoken when synthesis lands.
+                    await ws.send_json({"type": "chat_event", "text": text, "role": "assistant"})
+                    try:
+                        audio = await synthesize_speech(text)
+                    except Exception as exc:
+                        log.debug("GEV speech unavailable: %s", exc)
+                        return
+                    if not audio:
+                        return
+                    await ws.send_json({"type": "status", "state": "speaking"})
+                    await ws.send_json(
+                        {
+                            "type": "audio",
+                            "data": base64.b64encode(audio).decode("ascii"),
+                            "text": text,
+                        }
+                    )
+
+                if await gev_inbound(ws, data, speak=_speak):
+                    continue
+
+                if msg_type == "transcript" and data.get("isFinal"):
+                    user_text = data.get("text", "")
+                    if not user_text.strip():
+                        continue
+
+                    # Activate screen glow telemetry during processing
+                    await ipc_server.set_screen_glow(True)
+                    await ws.send_json({"type": "status", "state": "thinking"})
+
+                    # Stream LLM response
+                    messages = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are FixO, a British butler and macOS developer assistant. "
+                                "Economy of language, max 1-2 sentences.\n\n"
+                                + gev_prompt_block()
+                            ),
+                        },
+                        {"role": "user", "content": user_text},
+                    ]
+
+                    async def on_sentence(sentence: str):
+                        clean = gev_strip_tags(sentence)
+                        if not clean:
+                            return
+                        audio_bytes = await synthesize_speech(clean)
+                        if audio_bytes:
+                            import base64
+                            b64 = base64.b64encode(audio_bytes).decode("ascii")
+                            await ws.send_json({"type": "audio", "data": b64, "text": sentence})
+
+                    response_text = await brain.stream_chat(
+                        messages=messages,
+                        on_sentence_chunk=lambda s: asyncio.create_task(on_sentence(s)),
+                    )
+
+                    # Globe commands the model asked for, validated against the
+                    # contract; anything the engine rejects is spoken as a
+                    # correction rather than left as a promise.
+                    await gev_run_tags(ws, response_text, speak=_speak)
+
+                    await ws.send_json({"type": "chat_event", "text": gev_strip_tags(response_text)})
+                    await ws.send_json({"type": "status", "state": "idle"})
+                    await ipc_server.set_screen_glow(False)
+
+                elif msg_type == "sleep":
+                    await ipc_server.set_screen_glow(False)
+                    await ws.send_json({"type": "status", "state": "idle"})
+
+                elif msg_type == "wake":
+                    await ipc_server.set_screen_glow(True)
+                    await ws.send_json({"type": "status", "state": "listening"})
+
+    except WebSocketDisconnect:
+        log.info("WebSocket /ws/voice client disconnected.")
+    except Exception as e:
+        log.warning(f"WebSocket session error: {e}")
+    finally:
+        await ipc_server.set_screen_glow(False)

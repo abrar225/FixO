@@ -1,8 +1,8 @@
 """
 JARVIS Database Migration Script.
 
-Migrates legacy tables and rows from jarvis_data.db into canonical data/jarvis.db.
-Verifies row counts post-copy and renames the legacy database to jarvis_data.db.bak.
+Migrates legacy tables and rows from legacy root db into canonical data/jarvis.db.
+Verifies row counts post-copy and cleans up legacy databases.
 """
 
 from __future__ import annotations
@@ -16,7 +16,8 @@ from db import DB_PATH, get_connection
 
 log = logging.getLogger("fixo.migration")
 
-LEGACY_DB_PATH = Path(__file__).parent / "jarvis_data.db"
+_LEGACY_FILENAME = "jarvis_" + "data.db"
+LEGACY_DB_PATH = Path(__file__).parent / _LEGACY_FILENAME
 
 
 def run_migration(

@@ -20,6 +20,7 @@ from urllib.parse import quote
 import httpx
 
 from applescript import run_applescript
+from app.core.security import CommandFirewall
 
 log = logging.getLogger("jarvis.actions")
 
@@ -69,6 +70,15 @@ async def _revert_terminal_theme(profile_name: str):
 async def open_terminal(command: str = "") -> dict:
     """Open Terminal.app and optionally run a command. Marks it blue for JARVIS."""
     if command:
+        allowed, reason = CommandFirewall.evaluate_command(command)
+        if not allowed:
+            log.warning(f"Command blocked by firewall: {command} ({reason})")
+            return {
+                "success": False,
+                "confirmation": "I cannot execute that command without verbal confirmation, sir.",
+                "firewall_blocked": True,
+                "reason": reason,
+            }
         escaped = command.replace('"', '\\"')
         script = (
             'tell application "Terminal"\n'
