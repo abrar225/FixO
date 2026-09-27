@@ -354,6 +354,62 @@ html, body {
   transform: scale(1);
 }
 
+/* Next commands worth saying, offered when the globe comes up. Rendered from
+   live engine state and filtered through GEV's command contract. */
+.gev-suggestions {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translate(-50%, 12px);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  max-width: min(760px, calc(100vw - 48px));
+  z-index: 30;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.35s ease, transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.gev-suggestions.visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+.gev-chip {
+  font-family: var(--hud-font);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--jarvis-cyan);
+  background: var(--hud-glass);
+  border: 1px solid var(--hud-border);
+  border-radius: 999px;
+  padding: 8px 14px;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease;
+}
+
+.gev-chip:hover,
+.gev-chip:focus-visible {
+  border-color: var(--hud-border-bright);
+  box-shadow: 0 0 14px var(--jarvis-cyan-dim);
+  outline: none;
+}
+
+.gev-chip.invoked {
+  color: var(--jarvis-gold);
+  border-color: var(--jarvis-gold-glow);
+}
+
+.gev-viewport-container.mode-core ~ .gev-suggestions {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* ─────────────────────────────────────────────────────────────────────────────
    Tactical Holographic HUD Overlay & Corner Telemetry
    ───────────────────────────────────────────────────────────────────────────── */

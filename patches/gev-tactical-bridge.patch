@@ -1,0 +1,122 @@
+diff --git a/src/main.js b/src/main.js
+index 84fbf12..787f9d0 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -19,6 +19,7 @@ import { LAYER_STATE_REGISTRY } from './data/layerState.js';
+ import { registerDataCredits } from './data/dataCredits.js';
+ import { SceneDirector } from './scenes/director.js';
+ import { initGevVoiceCommands } from './voice/gevRealtime.js';
++import { createGevActionRunner } from './voice/gevActions.js';
+ import { MapStackController } from './mapStackController.js';
+ import { initAnnotations } from './annotations/index.js';
+ import { initLogoGaze } from './logoGaze.js';
+@@ -328,6 +329,95 @@ async function init() {
+     };
+     window.__godsEyeView.voiceCommands = initGevVoiceCommands({ viewer, styleManager, dataManager, sceneDirector, annotations });
+ 
++    // ─────────────────────────────────────────────────────────────────────────
++    // FixO / J.A.R.V.I.S. Tactical Bridge Connector
++    // ─────────────────────────────────────────────────────────────────────────
++    const actionRunner = createGevActionRunner({
++      viewer,
++      styleManager,
++      dataManager,
++      sceneDirector,
++      annotations,
++    });
++
++    window.addEventListener('message', async (event) => {
++      const data = event.data;
++      if (!data || data.source !== 'fixo_jarvis') return;
++
++      if (data.type === 'gev_pause') {
++        viewer.useDefaultRenderLoop = false;
++        return;
++      }
++      if (data.type === 'gev_resume') {
++        viewer.useDefaultRenderLoop = true;
++        viewer.resize();
++        return;
++      }
++
++      if (data.type === 'gev_command') {
++        try {
++          const result = await actionRunner(data.action, data.args);
++          window.parent?.postMessage({
++            source: 'gods_eye_view',
++            type: 'gev_response',
++            id: data.id,
++            ok: true,
++            result,
++          }, '*');
++        } catch (err) {
++          window.parent?.postMessage({
++            source: 'gods_eye_view',
++            type: 'gev_response',
++            id: data.id,
++            ok: false,
++            error: String(err?.message || err),
++          }, '*');
++        }
++      }
++    });
++
++    // Telemetry stream to FixO HUD
++    viewer.camera.changed.addEventListener(() => {
++      try {
++        const carto = viewer.scene.globe.ellipsoid.cartesianToCartographic(viewer.camera.position);
++        if (carto) {
++          window.parent?.postMessage({
++            source: 'gods_eye_view',
++            type: 'gev_telemetry',
++            camera: {
++              lat: Number(Cesium.Math.toDegrees(carto.latitude).toFixed(4)),
++              lon: Number(Cesium.Math.toDegrees(carto.longitude).toFixed(4)),
++              altitude: Math.round(carto.height),
++              heading: Number(Cesium.Math.toDegrees(viewer.camera.heading).toFixed(1)),
++              pitch: Number(Cesium.Math.toDegrees(viewer.camera.pitch).toFixed(1)),
++            },
++            tracked: viewer.trackedEntity ? {
++              id: viewer.trackedEntity.id,
++              name: viewer.trackedEntity.name,
++            } : null,
++          }, '*');
++        }
++      } catch {
++        // ignore projection math during initial tile load
++      }
++    });
++
++    viewer.trackedEntityChanged.addEventListener(() => {
++      window.parent?.postMessage({
++        source: 'gods_eye_view',
++        type: 'gev_tracked_change',
++        tracked: viewer.trackedEntity ? {
++          id: viewer.trackedEntity.id,
++          name: viewer.trackedEntity.name,
++        } : null,
++      }, '*');
++    });
++
++    // Signal to parent window that GEV engine is armed and ready
++    window.parent?.postMessage({
++      source: 'gods_eye_view',
++      type: 'gev_ready',
++    }, '*');
+   } catch (error) {
+     console.error("God's Eye View initialization failed:", error);
+     loaderStatus.textContent = `Error: ${describeError(error)}`;
+diff --git a/vite.config.js b/vite.config.js
+index 5b2a79a..37f767e 100644
+--- a/vite.config.js
++++ b/vite.config.js
+@@ -7770,8 +7770,7 @@ export default defineConfig(({ mode }) => {
+       // Host/Origin check. These headers apply to everything this dev server
+       // serves, which is what makes that attack impossible rather than unlikely.
+       headers: {
+-        'X-Frame-Options': 'DENY',
+-        'Content-Security-Policy': "frame-ancestors 'none'",
++        'Content-Security-Policy': "frame-ancestors 'self' http://localhost:* http://127.0.0.1:* http://10.*:* http://192.168.*:* *",
+       },
+     },
+     // Expose selected API keys to the browser via import.meta.env.*

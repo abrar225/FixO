@@ -30,6 +30,12 @@ export interface GevConnectorOptions {
   gevUrl?: string;
 }
 
+export interface GevSuggestion {
+  label: string;
+  action: string;
+  args: Record<string, unknown>;
+}
+
 class GevConnector {
   private iframe: HTMLIFrameElement | null = null;
   private container: HTMLElement | null = null;
@@ -236,34 +242,12 @@ class GevConnector {
     return this.currentMode;
   }
 
-  // ── High-Level Convenience Verbs for FixO Assistant ──
-
-  public async flyTo(location: string) {
-    this.setViewportMode("globe");
-    return this.sendCommand("fly_to_location", { query: location });
-  }
-
-  public async zoomToGlobe() {
-    this.setViewportMode("globe");
-    return this.sendCommand("zoom_to_globe");
-  }
-
-  public async trackEntity(target: string, type: "flight" | "satellite" | "vessel" = "flight") {
-    this.setViewportMode("globe");
-    if (type === "flight") {
-      return this.sendCommand("track_aircraft", { query: target });
-    } else if (type === "satellite") {
-      return this.sendCommand("track_satellite", { query: target });
-    }
-    return this.sendCommand("track_entity", { query: target, type });
-  }
-
-  public async setLayer(layerId: string, enabled: boolean) {
-    return this.sendCommand("set_layer_visibility", { layerId, enabled });
-  }
-
-  public async setSensorShader(mode: "normal" | "flir" | "nvg" | "surveillance" | "noir") {
-    return this.sendCommand("set_style", { style: mode });
+  /**
+   * Pause rendering without dropping the viewport, so the engine keeps its
+   * camera and layer state when FixO returns to the core display.
+   */
+  public isAttached(): boolean {
+    return !!this.iframe;
   }
 }
 

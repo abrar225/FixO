@@ -16,7 +16,7 @@ import { initTacticalHud } from "./hud";
 import { createAudioVisualizer } from "./audioVisualizer";
 import { soundFx } from "./soundFx";
 import { initJarvisCursor } from "./cursor";
-import { gevConnector } from "./gevConnector";
+import { gevConnector, type GevSuggestion } from "./gevConnector";
 import "./style.css";
 
 // Initialize Custom Holographic J.A.R.V.I.S. Cursor
@@ -379,31 +379,36 @@ socket.onMessage((msg) => {
     }
   } else if (type === "text") {
     console.log("[J.A.R.V.I.S.]", msg.text);
-  } else if (type === "gev_action") {
+  } else if (type === "gev_command") {
+    // FixO's Python bridge has already validated this against GEV's real
+    // command contract. This side is a relay: run it, report the outcome back,
+    // and let the bridge decide what FixO says. No verb mapping lives here.
+    const commandId = msg.id as string;
     const action = msg.action as string;
-    console.log("[J.A.R.V.I.S.] Planetary action received:", action, msg);
+    const args = (msg.args as Record<string, unknown>) || {};
     if (gevConnector.getViewportMode() === "core") {
       gevConnector.setViewportMode("globe");
     }
-    if (action === "fly") {
-      const target = (msg.target as string) || (msg.location as string) || "San Francisco";
-      gevConnector.flyTo(target);
-    } else if (action === "track") {
-      const target = (msg.target as string) || (msg.id as string) || "";
-      const trackType = (msg.track_type as any) || "flight";
-      gevConnector.trackEntity(target, trackType);
-    } else if (action === "layer") {
-      const layer = (msg.layer as string) || "";
-      gevConnector.setLayer(layer, msg.enabled !== false);
-    } else if (action === "sensor") {
-      const mode = (msg.mode as any) || "normal";
-      gevConnector.setSensorShader(mode);
-    } else if (action === "view") {
-      const mode = (msg.mode as any) || "globe";
-      gevConnector.setViewportMode(mode);
-    } else if (action === "reset") {
-      gevConnector.zoomToGlobe();
-    }
+    gevConnector
+      .sendCommand(action, args)
+      .then((result) => {
+        socket.send({ type: "gev_result", id: commandId, ok: true, result });
+      })
+      .catch((err: unknown) => {
+        socket.send({
+          type: "gev_result",
+          id: commandId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  } else if (type === "gev_viewport") {
+    // Viewport presentation is host chrome, not a geospatial command.
+    const mode = (msg.mode as "core" | "globe" | "pip") || "globe";
+    gevConnector.setViewportMode(mode);
+    if (mode !== "core") socket.send({ type: "gev_suggest" });
+  } else if (type === "gev_suggestions") {
+    showGevSuggestions((msg.suggestions as GevSuggestion[]) || []);
   } else if (type === "task_spawned") {
     console.log("[task]", "spawned:", msg.task_id, msg.prompt);
   } else if (type === "task_complete") {
@@ -583,6 +588,37 @@ setTimeout(() => {
 // ---------------------------------------------------------------------------
 // Initialize God's Eye View Planetary Tactical Engine
 // ---------------------------------------------------------------------------
+
+// Suggestions are generated server-side from live engine state and re-checked
+// against GEV's command contract, so a chip can only ever be something the
+// engine is able to do right now.
+function showGevSuggestions(items: GevSuggestion[]) {
+  let bar = document.getElementById("gev-suggestions");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "gev-suggestions";
+    bar.className = "gev-suggestions";
+    document.body.appendChild(bar);
+  }
+  bar.innerHTML = "";
+  if (!items.length) {
+    bar.classList.remove("visible");
+    return;
+  }
+  for (const item of items) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "gev-chip";
+    chip.textContent = item.label;
+    chip.addEventListener("click", () => {
+      socket.send({ type: "gev_invoke", action: item.action, args: item.args });
+      chip.classList.add("invoked");
+    });
+    bar.appendChild(chip);
+  }
+  bar.classList.add("visible");
+}
+
 gevConnector.init("gev-viewport-container", {
   onTelemetry: (telemetry) => {
     const coordsEl = document.getElementById("hud-gev-coords");

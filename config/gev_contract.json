@@ -1,0 +1,1210 @@
+{
+  "_meta": {
+    "source": "spike/gods-eye-view :: vite.config.js#GEV_REALTIME_TOOLS",
+    "gev_pinned_sha": "25838e056aafeca7456eb2ad48123ffe0c4029c7",
+    "action_count": 28,
+    "generated_by": "scripts/extract_gev_contract.mjs",
+    "do_not_hand_edit": true
+  },
+  "actions": [
+    {
+      "name": "fly_to_location",
+      "description": "Fly the God's Eye View camera to a known city, geocoded country/region/city/landmark, or explicit WGS84 coordinate. Countries/cities frame the whole place; landmarks/buildings use close framing.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "locationId": {
+          "type": "string",
+          "enum": [
+            "austin",
+            "sf",
+            "nyc",
+            "tokyo",
+            "london",
+            "paris",
+            "dubai",
+            "dc"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Known city preset ID. Use when the requested place matches one of these cities."
+        },
+        "query": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Plain place search query, e.g. \"London\", \"Eiffel Tower\", or \"Dubai Marina\"."
+        },
+        "latitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -90,
+          "maximum": 90,
+          "required": false,
+          "description": ""
+        },
+        "longitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -180,
+          "maximum": 180,
+          "required": false,
+          "description": ""
+        },
+        "viewMode": {
+          "type": "string",
+          "enum": [
+            "close",
+            "overview"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional framing intent. Usually omit this; GEV infers whole-place framing for countries/cities and close framing for landmarks."
+        },
+        "rangeM": {
+          "type": "number",
+          "enum": null,
+          "minimum": 100,
+          "maximum": 20000000,
+          "required": false,
+          "description": "Optional camera range from the target in meters. Omit it for automatic whole-country/whole-city or close-landmark framing; provide it only when the user explicitly requests a numeric height or distance."
+        },
+        "waitForArrival": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Set true when a later tool depends on the destination viewport. The result then waits for the camera flight and returns arrived=true; cancellation returns ok=false."
+        }
+      }
+    },
+    {
+      "name": "select_nearest_aircraft",
+      "description": "Atomically fly to a place, wait for arrival, enable and load Flights or Military Flights in that viewport, exclude on-ground records, and select/follow the nearest airborne aircraft. Healthy fallback feeds remain usable and are reported in the result. This does not open Contacts or Cockpit.",
+      "strict": true,
+      "required": [
+        "layerId"
+      ],
+      "args": {
+        "layerId": {
+          "type": "string",
+          "enum": [
+            "flights",
+            "military"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "Aircraft layer to enable and search. Use flights unless the user explicitly asks for military aircraft."
+        },
+        "locationId": {
+          "type": "string",
+          "enum": [
+            "austin",
+            "sf",
+            "nyc",
+            "tokyo",
+            "london",
+            "paris",
+            "dubai",
+            "dc"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Known city preset ID when the place matches one of these cities."
+        },
+        "locationQuery": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Free-form destination when no locationId matches."
+        },
+        "latitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -90,
+          "maximum": 90,
+          "required": false,
+          "description": ""
+        },
+        "longitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -180,
+          "maximum": 180,
+          "required": false,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "adjust_camera_zoom",
+      "description": "Move the current Cesium camera closer to or farther from what it is presently looking at. Use for relative zoom requests without changing location.",
+      "strict": true,
+      "required": [
+        "direction",
+        "amount"
+      ],
+      "args": {
+        "direction": {
+          "type": "string",
+          "enum": [
+            "in",
+            "out"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        },
+        "amount": {
+          "type": "string",
+          "enum": [
+            "little",
+            "medium",
+            "lot"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "Use little for phrases like \"a bit\" or \"a little\", medium for ordinary zoom requests, and lot for \"way out/in\"."
+        }
+      }
+    },
+    {
+      "name": "zoom_to_globe",
+      "description": "Pull the camera out to an ABSOLUTE full-Earth globe view (~18,000 km altitude, the whole planet in frame), keeping the current region centered. Use for \"globe view\", \"whole earth\", \"see the planet\", \"zoom all the way out\". Never use adjust_camera_zoom for these — its relative steps cannot reach the globe.",
+      "strict": true,
+      "required": [],
+      "args": {}
+    },
+    {
+      "name": "set_layer_visibility",
+      "description": "Enable or disable one registered God's Eye View data layer.",
+      "strict": true,
+      "required": [
+        "layerId",
+        "enabled"
+      ],
+      "args": {
+        "layerId": {
+          "type": "string",
+          "enum": [
+            "flights",
+            "military",
+            "earthquakes",
+            "satellites",
+            "rocket-launches",
+            "traffic",
+            "cctv",
+            "radio",
+            "bikeshare",
+            "ais-live-vessels",
+            "local-datacenters",
+            "local-dams",
+            "telegeography-submarine-cables",
+            "local-firms"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "Common-name mapping for the non-obvious ids: space mission(s) → rocket-launches; fires/wildfires/active fires → local-firms (NASA FIRMS); ships/vessels/boats → ais-live-vessels; undersea/submarine cables → telegeography-submarine-cables; datacenters → local-datacenters; dams → local-dams; bikes/bike share → bikeshare; street traffic/congestion → traffic; traffic cameras → cctv; internet radio/stations → radio."
+        },
+        "enabled": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "show_data_layers_menu",
+      "description": "Open the data layers dropdown/menu and optionally scroll to a specific layer row without toggling it.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "layerId": {
+          "type": "string",
+          "enum": [
+            "flights",
+            "military",
+            "earthquakes",
+            "satellites",
+            "traffic",
+            "cctv",
+            "radio",
+            "bikeshare",
+            "ais-live-vessels",
+            "local-datacenters",
+            "local-dams",
+            "telegeography-submarine-cables",
+            "local-firms"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional layer row to scroll into view and highlight."
+        }
+      }
+    },
+    {
+      "name": "set_panel_open",
+      "description": "Open or close a GEV UI panel/dropdown.",
+      "strict": true,
+      "required": [
+        "panelId",
+        "open"
+      ],
+      "args": {
+        "panelId": {
+          "type": "string",
+          "enum": [
+            "data-panel",
+            "location-bar",
+            "control-panel",
+            "cctv-panel",
+            "radio-panel",
+            "scene-panel",
+            "pp-toggles",
+            "global-context-panel"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        },
+        "open": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "set_context_mode",
+      "description": "Enter or exit the Global Context sub-mode used by Contacts and Space Missions. Use Contacts only when the user explicitly requests Contacts, and Space Missions only when explicitly requested. A request to open the parent Context panel alone uses set_panel_open and must not activate either sub-mode. Selecting an aircraft does not imply Context.",
+      "strict": true,
+      "required": [
+        "mode"
+      ],
+      "args": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "contacts",
+            "flights",
+            "space-missions",
+            "missions"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "Use off to exit context mode."
+        }
+      }
+    },
+    {
+      "name": "control_cockpit",
+      "description": "Read or control Cockpit when the user explicitly requests Cockpit: establish Contacts and enter from a selected or tracked aircraft; exit; or navigate nearby Contacts with optional filters. Selecting or viewing an aircraft alone must not enter Cockpit.",
+      "strict": true,
+      "required": [
+        "action"
+      ],
+      "args": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "enter",
+            "exit",
+            "previous",
+            "next",
+            "prev",
+            "status"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "previous/next (or prev) navigates through nearby contacts in Cockpit context."
+        },
+        "targetLayer": {
+          "type": "string",
+          "enum": [
+            "flights",
+            "military",
+            "ais-live-vessels",
+            "military-installations"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional contact layer filter for next/previous (for example military for a military-only cycle)."
+        },
+        "aircraftClass": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional aircraft class filter (for example helicopter) when using next/previous navigation."
+        }
+      }
+    },
+    {
+      "name": "set_visual_style",
+      "description": "Set the active God's Eye View visual filter/style.",
+      "strict": true,
+      "required": [
+        "style"
+      ],
+      "args": {
+        "style": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "retro",
+            "surveillance",
+            "thermal",
+            "anime",
+            "noir",
+            "snow"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "get_entity_context",
+      "description": "Get current GEV scene context, including basemap/3D-tile target context, selected entity metadata if active, and entities currently visible in the camera view.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "selected",
+            "in_view"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Use auto by default. selected returns the clicked/selected entity; in_view returns visible entities near the screen center."
+        },
+        "layerId": {
+          "type": "string",
+          "enum": [
+            "local-datacenters",
+            "local-dams",
+            "telegeography-submarine-cables",
+            "local-firms"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional layer filter for visible entity context."
+        },
+        "limit": {
+          "type": "number",
+          "enum": null,
+          "minimum": 1,
+          "maximum": 12,
+          "required": false,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "get_current_view_state",
+      "description": "Read the current camera, style, Context, Cockpit, HUD, detection, map stack, post-processing, scene-playback, tracked-entity, and layer state before choosing another action.",
+      "strict": true,
+      "required": [],
+      "args": {}
+    },
+    {
+      "name": "set_hud",
+      "description": "Control the intelligence HUD overlay: visibility and/or layout variant.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "visible": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off",
+            "auto"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "auto restores style-driven show/hide."
+        },
+        "layout": {
+          "type": "string",
+          "enum": [
+            "tactical",
+            "operator",
+            "minimal"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "set_detection",
+      "description": "Control the detection overlay: on/off, density-derived Sparse/Balanced/Dense profile, and Elastic/Weighted layer allocation.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "enabled": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "false turns detection OFF; true restores the current density-derived profile."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "sparse",
+            "balanced",
+            "dense"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        },
+        "densityPct": {
+          "type": "number",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Density snaps to 0, 25, 50, 75, or 100 and derives the active profile."
+        },
+        "allocationStrategy": {
+          "type": "string",
+          "enum": [
+            "elastic",
+            "weighted"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Elastic splits evenly then lends unused slots; Weighted follows demand and semantic weight."
+        }
+      }
+    },
+    {
+      "name": "set_map_stack",
+      "description": "Switch the basemap/imagery stack (NOT the satellites data layer and NOT a visual style filter).",
+      "strict": true,
+      "required": [
+        "stack"
+      ],
+      "args": {
+        "stack": {
+          "type": "string",
+          "enum": [
+            "photoreal",
+            "bing-aerial",
+            "bing-labels",
+            "esri-imagery",
+            "osm"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "photoreal = Google 3D. Use bing-aerial only when the user explicitly says \"Bing aerial\" — \"satellite(s)\" never means a basemap; only the explicit phrase \"Esri\" / \"Esri imagery\" means esri-imagery."
+        }
+      }
+    },
+    {
+      "name": "set_post_processing",
+      "description": "Control bloom and sharpen post-processing toggles and intensities.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "bloom": {
+          "type": "object",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        },
+        "sharpen": {
+          "type": "object",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "control_scene",
+      "description": "Cinematic scene playback: list scenes, play one scene by name, stop, advance, or read status. Play starts a single named scene and returns immediately.",
+      "strict": true,
+      "required": [
+        "action"
+      ],
+      "args": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "play",
+            "stop",
+            "next",
+            "status"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        },
+        "sceneId": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Scene id or (partial) title for play."
+        }
+      }
+    },
+    {
+      "name": "control_cctv",
+      "description": "CCTV camera operations: enable/disable the layer, select a camera by name, next/prev/nearest/focus, toggle coverage wedges / projection overlay / auto-hop, \"viewshed\" for color-coded per-camera coverage volumes, and \"adjust\" for the on-camera calibration gizmo.",
+      "strict": true,
+      "required": [
+        "action"
+      ],
+      "args": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "enable",
+            "disable",
+            "select",
+            "next",
+            "prev",
+            "nearest",
+            "focus",
+            "coverage",
+            "viewshed",
+            "adjust",
+            "projection",
+            "autohop"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        },
+        "cameraQuery": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Camera name or id for select."
+        },
+        "enabled": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Explicit on/off for coverage/viewshed/adjust/projection/autohop; omit to toggle."
+        }
+      }
+    },
+    {
+      "name": "control_radio",
+      "description": "Control Internet Radio playback without moving the map. Use select whenever the request includes a station category, name, country, coordinates, or nearby place—even when the user says play. Use play only for an unqualified \"turn on/start the radio\" request so the current or nearest station begins. Enable only reveals the Radio layer/markers without audio. Also supports disable, resume, pause, stop, next/previous, volume, and status.",
+      "strict": true,
+      "required": [
+        "action"
+      ],
+      "args": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "enable",
+            "disable",
+            "play",
+            "resume",
+            "pause",
+            "stop",
+            "next",
+            "previous",
+            "volume",
+            "select",
+            "status"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "Use select for any request qualified by category, station, country, coordinates, or place. Use play only for an unqualified turn on/start/listen request. Use enable only when the user explicitly asks to show or enable the Radio layer or its markers without requesting audio."
+        },
+        "volumePct": {
+          "type": "number",
+          "enum": null,
+          "minimum": 0,
+          "maximum": 100,
+          "required": false,
+          "description": "Required for volume; sets the persistent Radio playback volume."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "all",
+            "news",
+            "talk",
+            "weather",
+            "public-safety",
+            "aviation-marine",
+            "traffic-transit",
+            "music"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Station category for select/next/previous. When the user requests playback with a category, action must be select, not play."
+        },
+        "locationId": {
+          "type": "string",
+          "enum": [
+            "austin",
+            "sf",
+            "nyc",
+            "tokyo",
+            "london",
+            "paris",
+            "dubai",
+            "dc"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Known nearby-city anchor for select."
+        },
+        "locationQuery": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Place to search near, such as \"Austin, Texas\" or \"Seattle\". Selection does not fly the camera."
+        },
+        "latitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -90,
+          "maximum": 90,
+          "required": false,
+          "description": ""
+        },
+        "longitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -180,
+          "maximum": 180,
+          "required": false,
+          "description": ""
+        },
+        "country": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Country code or name filter, for example US or United States."
+        },
+        "stationQuery": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional station name/tag substring."
+        }
+      }
+    },
+    {
+      "name": "track_entity",
+      "description": "Find and follow a specific aircraft (callsign/ICAO hex), ship (name/MMSI), or satellite (name/NORAD id) on enabled layers. Camera follows the entity.",
+      "strict": true,
+      "required": [
+        "query"
+      ],
+      "args": {
+        "query": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "Callsign, ship name, satellite name, ICAO hex, MMSI, or NORAD id."
+        },
+        "layerId": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Optional layer hint: flights | military | ais-live-vessels | satellites."
+        }
+      }
+    },
+    {
+      "name": "stop_tracking",
+      "description": "Stop following the tracked aircraft/satellite and clear any selected vessel.",
+      "strict": true,
+      "required": [],
+      "args": {}
+    },
+    {
+      "name": "frame_overhead",
+      "description": "Cinematically frame entities near the current view: pulls the camera back and angles it so nearby aircraft, ships, or satellites are visible together.",
+      "strict": true,
+      "required": [
+        "target"
+      ],
+      "args": {
+        "target": {
+          "type": "string",
+          "enum": [
+            "flights",
+            "military",
+            "satellites",
+            "vessels"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        },
+        "radiusKm": {
+          "type": "number",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Search radius around the view target. Defaults: 150 aircraft, 120 ships, 3000 satellites."
+        }
+      }
+    },
+    {
+      "name": "annotate_map",
+      "description": "Draw annotations on the 3D map to visually point out what you are talking about — like sketching on a whiteboard over the world. Use this whenever you mention a specific place, building, campus, boundary, district, or a relationship between two places, so the user can SEE what you mean. Give place NAMES (preferred) or explicit lat/lng; the app resolves them to real-world positions and real building/area outlines — never guess pixel positions. Call this as you begin describing something, and you may mark several places in one call.",
+      "strict": true,
+      "required": [
+        "annotations"
+      ],
+      "args": {
+        "annotations": {
+          "type": "array",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": "One or more things to mark. Mark multiple related places together when describing them as a group."
+        },
+        "flyTo": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Also move the camera to frame the first annotation. Default false — leave false if the user is already looking at the spot."
+        },
+        "persist": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Keep annotations until cleared (true, default) or let them auto-fade after ~20s (false)."
+        }
+      }
+    },
+    {
+      "name": "clear_annotations",
+      "description": "Erase ALL map annotations previously drawn with annotate_map. Call this ONLY when the user EXPLICITLY asks to clear or reset the map. Annotations accumulate and persist across navigation and topic changes by design — never clear on your own initiative.",
+      "strict": true,
+      "required": [],
+      "args": {}
+    },
+    {
+      "name": "move_camera",
+      "description": "Direct the camera like a drone operator: orbit the current view target, pan, tilt, or rotate — one bounded nudge (mode=once) or continuous motion until stopped (mode=continuous). Continuous motion also stops on any manual camera input or when a navigation tool runs. Say the RESULTING state when confirming (\"Orbiting slowly\").",
+      "strict": true,
+      "required": [
+        "motion"
+      ],
+      "args": {
+        "motion": {
+          "type": "string",
+          "enum": [
+            "orbit",
+            "pan",
+            "tilt",
+            "rotate",
+            "stop"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": true,
+          "description": ""
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "up",
+            "down"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Required except for orbit (defaults right/clockwise) and stop."
+        },
+        "speed": {
+          "type": "string",
+          "enum": [
+            "slow",
+            "normal",
+            "fast"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "once",
+            "continuous"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "once = bounded eased nudge (default); continuous = until stop/manual input."
+        }
+      }
+    },
+    {
+      "name": "fly_route",
+      "description": "Cinematic dolly along an EXISTING route annotation (drawn earlier with annotate_map type=route) — flies the street-following path from start to end. Omit label for the newest route. If no route is drawn, this fails with guidance: draw the route first.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "label": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Match an existing route mark by (partial) label."
+        },
+        "speed": {
+          "type": "string",
+          "enum": [
+            "slow",
+            "normal",
+            "fast"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        }
+      }
+    },
+    {
+      "name": "analyst_query",
+      "description": "Answer questions ABOUT the data currently loaded on the map — counts, lists, superlatives, and attribute filters over live layers (flights, military, ships, fires, earthquakes). Examples: \"how many flights over Texas\", \"biggest fire near LA\", \"which ships are headed to Oakland\", \"anything above 40,000 feet\", \"fastest thing in view\". Queries ONLY client-side data from ENABLED layers — if the needed layer is off, say so and offer to enable it. For a follow-up about the previous answer's set (\"which of those is closest?\"), set followUp=true and send only the new filters/sort.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "layers": {
+          "type": "array",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Layers to query. fires/wildfires → local-firms; ships/vessels → ais-live-vessels."
+        },
+        "scope": {
+          "type": "object",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Spatial scope. Default: view (near the camera). Use kind=region for \"over Texas\"-style asks; kind=anywhere for global questions."
+        },
+        "filters": {
+          "type": "array",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Attribute predicates, ANDed. ALTITUDE IS METERS (40,000 ft = 12192). Fields: altitudeM, speedMps, military, onGround, aircraftClass, callsign, operator, routeOrigin, routeDestination, originCountry (flights); speedKts, shipType, destination (ships); frp, confidence (fires); magnitude, depthKm, place (earthquakes)."
+        },
+        "sortBy": {
+          "type": "string",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "Field to rank by, or \"distance\" for nearest-first."
+        },
+        "sortDir": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        },
+        "limit": {
+          "type": "number",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": ""
+        },
+        "followUp": {
+          "type": "boolean",
+          "enum": null,
+          "minimum": null,
+          "maximum": null,
+          "required": false,
+          "description": "true = re-query the PREVIOUS result set instead of fresh data."
+        }
+      }
+    },
+    {
+      "name": "next_iss_pass",
+      "description": "When the user asks when the ISS / the space station will next fly over: returns the next visible ISS pass for the current camera location (or an explicit lat/lon) — rise time (ISO + minutes from now), rise compass direction, peak elevation, and duration. Requires the satellites layer to have loaded its catalog at least once this session; if it hasn't, tell the user to enable the satellites layer and try again.",
+      "strict": true,
+      "required": [],
+      "args": {
+        "latitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -90,
+          "maximum": 90,
+          "required": false,
+          "description": "Optional observer latitude. Omit to use the current camera position."
+        },
+        "longitude": {
+          "type": "number",
+          "enum": null,
+          "minimum": -180,
+          "maximum": 180,
+          "required": false,
+          "description": "Optional observer longitude. Omit to use the current camera position."
+        },
+        "minElevationDeg": {
+          "type": "number",
+          "enum": null,
+          "minimum": 5,
+          "maximum": 60,
+          "required": false,
+          "description": "Minimum peak elevation (deg) to count as a pass. Default 10."
+        }
+      }
+    }
+  ],
+  "vocab": {
+    "layer_aliases": {
+      "flights": "flights",
+      "planes": "flights",
+      "aircraft": "flights",
+      "military": "military",
+      "military flights": "military",
+      "earthquakes": "earthquakes",
+      "quakes": "earthquakes",
+      "satellites": "satellites",
+      "space mission": "rocket-launches",
+      "space missions": "rocket-launches",
+      "missions": "rocket-launches",
+      "traffic": "traffic",
+      "street traffic": "traffic",
+      "cctv": "cctv",
+      "cameras": "cctv",
+      "radio": "radio",
+      "internet radio": "radio",
+      "radio stations": "radio",
+      "bikeshare": "bikeshare",
+      "bikes": "bikeshare",
+      "ais": "ais-live-vessels",
+      "ships": "ais-live-vessels",
+      "vessels": "ais-live-vessels",
+      "live vessels": "ais-live-vessels",
+      "datacenters": "local-datacenters",
+      "data centers": "local-datacenters",
+      "data centres": "local-datacenters",
+      "dams": "local-dams",
+      "submarine cables": "telegeography-submarine-cables",
+      "cables": "telegeography-submarine-cables",
+      "telegeography": "telegeography-submarine-cables",
+      "firms": "local-firms",
+      "fires": "local-firms",
+      "active fires": "local-firms"
+    },
+    "context_modes": {
+      "off": "off",
+      "none": "off",
+      "clear": "off",
+      "contacts": "flights",
+      "contact": "flights",
+      "flights": "flights",
+      "space missions": "space-missions",
+      "space-mission": "space-missions",
+      "space mission": "space-missions",
+      "space-missions": "space-missions",
+      "missions": "space-missions"
+    },
+    "map_stacks": {
+      "photoreal": "photoreal",
+      "google 3d": "photoreal",
+      "google": "photoreal",
+      "3d": "photoreal",
+      "photorealistic": "photoreal",
+      "bing-aerial": "bing-aerial",
+      "bing aerial": "bing-aerial",
+      "bing-labels": "bing-labels",
+      "bing labels": "bing-labels",
+      "labels": "bing-labels",
+      "aerial with labels": "bing-labels",
+      "esri-imagery": "esri-imagery",
+      "esri": "esri-imagery",
+      "esri imagery": "esri-imagery",
+      "esri satellite": "esri-imagery",
+      "osm": "osm",
+      "openstreetmap": "osm",
+      "open street map": "osm",
+      "road": "osm",
+      "roads": "osm",
+      "road map": "osm"
+    },
+    "panels": {
+      "data": "data-panel",
+      "data layers": "data-panel",
+      "layers": "data-panel",
+      "layer menu": "data-panel",
+      "data layer menu": "data-panel",
+      "locations": "location-bar",
+      "location": "location-bar",
+      "styles": "control-panel",
+      "filters": "control-panel",
+      "visual styles": "control-panel",
+      "cctv": "cctv-panel",
+      "cameras": "cctv-panel",
+      "radio": "radio-panel",
+      "internet radio": "radio-panel",
+      "radio stations": "radio-panel",
+      "context": "global-context-panel",
+      "context panel": "global-context-panel",
+      "global context": "global-context-panel",
+      "right context": "global-context-panel",
+      "context right panel": "global-context-panel",
+      "scenes": "scene-panel",
+      "scene": "scene-panel",
+      "post processing": "pp-toggles",
+      "hud controls": "pp-toggles",
+      "map stack": "control-panel",
+      "stack": "control-panel",
+      "basemap": "control-panel",
+      "map sources": "control-panel",
+      "sources": "control-panel"
+    },
+    "visual_styles": [
+      "normal",
+      "retro",
+      "surveillance",
+      "thermal",
+      "anime",
+      "noir",
+      "snow"
+    ],
+    "trackable_families": [
+      {
+        "layerId": "flights",
+        "kind": "aircraft"
+      },
+      {
+        "layerId": "military",
+        "kind": "aircraft"
+      },
+      {
+        "layerId": "ais-live-vessels",
+        "kind": "vessel"
+      },
+      {
+        "layerId": "satellites",
+        "kind": "satellite"
+      }
+    ],
+    "frame_targets": {
+      "flights": "flights",
+      "planes": "flights",
+      "aircraft": "flights",
+      "military": "military",
+      "military flights": "military",
+      "satellites": "satellites",
+      "vessels": "ais-live-vessels",
+      "ships": "ais-live-vessels"
+    },
+    "cockpit_target_layers": [
+      "flights",
+      "military",
+      "ais-live-vessels",
+      "military-installations"
+    ],
+    "location_ids": [
+      "austin",
+      "sf",
+      "nyc",
+      "tokyo",
+      "london",
+      "paris",
+      "dubai",
+      "dc"
+    ]
+  }
+}

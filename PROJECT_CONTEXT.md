@@ -15,10 +15,12 @@ The system enforces a strict butler persona: dry British wit, extreme economy of
 1. **One-Click Orchestrated Launch (`start.sh`)**:
    - Boots the optional OmniRoute AI Gateway daemon (port `20128`).
    - Ensures Ollama is running (`127.0.0.1:11434`) and unloads standby GPU models to ensure zero initial VRAM overhead.
-   - Starts the FixO FastAPI backend (`server.py`) on port `8340`.
-   - Starts the God's Eye View (GEV) geospatial Cesium/Three.js engine (`spike/gods-eye-view`) on port `4173`.
-   - Starts the Vite TypeScript frontend dev server on port `5173`.
-   - Launches Google Chrome directed to `http://localhost:5173`.
+   - Starts the God's Eye View geospatial engine (`spike/gods-eye-view`, Vite dev server) on port `4173`. The dev server — not `dist/` — is required because it brokers every provider key from `spike/gods-eye-view/.env`.
+   - Starts the FixO FastAPI daemon (`app.main:app`) on port `8340`.
+   - Compiles and launches the native Swift menu-bar agent (`FixONative`, `build/FixONative`).
+   - A single `trap` tears all four down together on Ctrl+C.
+
+   > **Migration caveat, verified against `start.sh`:** `server.py` remains the capable monolith (full action dispatch, memory, lookups, ~30 REST routes), while `app.main:app` is the slimmed native daemon. Both import `gev_bridge`, so God's Eye View commands work under either; other capability gaps between the two entry points persist. See `GEV.md`.
 
 2. **Full-Duplex Voice & Ambient Audio Pipeline**:
    - **Intake**: Browser Web Speech API or streaming 16kHz 16-bit PCM mic audio over WebSocket (`/ws/voice`).
@@ -304,31 +306,36 @@ sequenceDiagram
     participant SH as start.sh
     participant OR as OmniRoute (:20128)
     participant OL as Ollama (:11434)
-    participant PY as server.py (:8340)
+    participant GEV as God's Eye View (:4173)
+    participant PY as FixO daemon (:8340)
+    participant SW as FixONative (Swift)
     participant DB as SQLite (jarvis.db)
-    participant GEV as GEV Engine (:4173)
-    participant FE as Vite Frontend (:5173)
-    participant CH as Google Chrome
 
     SH->>OR: Check/Launch OmniRoute AI Gateway
     SH->>OL: Check/Launch Ollama Daemon
     SH->>OL: Stop pinned models (Free GPU VRAM)
-    SH->>PY: Launch backend (python server.py --port 8340)
+    SH->>GEV: npm --prefix spike/gods-eye-view run dev
+    activate GEV
+    GEV->>GEV: Load .env provider keys (Vite middleware brokers /api/*)
+    GEV-->>SH: Health check on http://localhost:4173/
+    deactivate GEV
+    SH->>PY: uvicorn app.main:app --port 8340
     activate PY
     PY->>DB: Open jarvis.db (WAL Mode, synchronous=NORMAL)
-    PY->>DB: Run migrations (create missing tables, FTS5 indexes)
-    PY->>PY: Initialize TTS engine (Kokoro-82M ONNX warm-up check)
-    PY->>PY: Initialize EarDaemon & WakeWord detector in background
-    PY->>PY: Start Proactive Ambient Queue background worker
+    PY->>PY: Load config/gev_contract.json (28 GEV commands)
+    PY->>PY: Bind native IPC socket /tmp/fixo_native.sock
     PY-->>SH: Health check returns 200 OK (/api/health)
     deactivate PY
-    SH->>GEV: Launch Vite server for spike/gods-eye-view
-    SH->>FE: Launch Vite dev server for frontend
-    FE-->>SH: Ready on http://localhost:5173
-    SH->>CH: open -a "Google Chrome" "http://localhost:5173"
-    CH->>FE: Load index.html & assets
-    FE->>PY: Connect WebSocket ws://localhost:8340/ws/voice
+    SH->>SW: swiftc FixONative/Sources/*.swift -> build/FixONative
+    activate SW
+    SW->>SW: Menu bar item + screen perimeter glow overlay
+    SW-->>SH: Ctrl+C trap tears down GEV + daemon + overlay together
 ```
+
+**Legacy path:** `python server.py --port 8340` still runs the full monolith — action
+dispatch, memory, calendar/mail/notes lookups, and ~30 REST routes — and serves
+`frontend/dist`. It shares `gev_bridge` with the native daemon, so the globe behaves
+identically under both. The Vite UI on :5173 is started manually, not by `start.sh`.
 
 ### 4.2 Voice Intake Loop (Audio In)
 
@@ -756,7 +763,9 @@ classDiagram
         +status(state: string, text: string)
         +stt_mode(mode: string, reason: string)
         +stt_partial(text: string)
-        +gev_action(action: string, params...)
+        +gev_command(id: string, action: string, args: object)
+        +gev_viewport(mode: string)
+        +gev_suggestions(suggestions: object[], camera: object, tracked: object)
         +chat_event(message: object)
         +task_spawned(task_id: string)
         +task_complete(task_id: string)
@@ -807,13 +816,31 @@ classDiagram
   ```json
   { "type": "stt_mode", "mode": "native", "reason": "Native Ear daemon active" }
   ```
-- **God's Eye View Action**:
+- **God's Eye View Command** (server -> host; `action`/`args` come straight from `config/gev_contract.json`, validated by `gev_bridge` before they are ever sent):
   ```json
-  { "type": "gev_action", "action": "fly", "target": "Tokyo" }
-  { "type": "gev_action", "action": "track", "target": "ISS", "track_type": "satellite" }
-  { "type": "gev_action", "action": "sensor", "mode": "flir" }
-  { "type": "gev_action", "action": "layer", "layer": "flights", "enabled": true }
+  { "type": "gev_command", "id": "cmd_1790538293749_89d840", "action": "fly_to_location", "args": { "query": "Tokyo" } }
+  { "type": "gev_command", "id": "cmd_...", "action": "track_entity", "args": { "query": "ISS", "layerId": "satellites" } }
+  { "type": "gev_command", "id": "cmd_...", "action": "set_visual_style", "args": { "style": "thermal" } }
+  { "type": "gev_command", "id": "cmd_...", "action": "set_layer_visibility", "args": { "layerId": "flights", "enabled": true } }
   ```
+- **God's Eye View Viewport** (server -> host; presentation is host chrome, never a GEV command):
+  ```json
+  { "type": "gev_viewport", "mode": "globe" }
+  ```
+- **God's Eye View Suggestions** (server -> host; generated from live engine state and re-checked against the contract, so every item is executable):
+  ```json
+  { "type": "gev_suggestions", "suggestions": [ { "label": "Show the satellites", "action": "set_layer_visibility", "args": { "layerId": "satellites", "enabled": true } } ], "camera": {}, "tracked": null }
+  ```
+- **Host -> server frames** (`gev_result` correlates to a `gev_command` id and is what lets FixO report failure instead of promising success; `gev_suggest` and `gev_invoke` are emitted when the viewport opens or a suggestion chip is tapped):
+  ```json
+  { "type": "gev_result", "id": "cmd_...", "ok": true, "result": { "label": "Dubai" } }
+  { "type": "gev_result", "id": "cmd_...", "ok": false, "error": "Nothing matched \"XX999\"" }
+  { "type": "gev_suggest" }
+  { "type": "gev_invoke", "action": "zoom_to_globe", "args": {} }
+  ```
+  The old `{ "type": "gev_action", ... }` frame is gone: it carried hand-mapped verbs
+  (`track_aircraft`, `set_style`) that God's Eye View does not implement, and nothing
+  ever read the reply. See `GEV.md`.
 - **Chat Feed Event**:
   ```json
   {
@@ -883,7 +910,7 @@ classDiagram
    - **Recommendation**: Factor out WebSocket handlers into `routers/websocket.py`, REST endpoints into `routers/api.py`, and cognitive routing into `core/hybrid_brain.py`.
 
 2. **Dual Database Fragmentation (Historical Debt)**:
-   - **Issue**: While `memory.py` and `memory_graph.py` write to `data/jarvis.db`, legacy modules (`learning.py`, `tracking.py`, `evolution.py`) contain fallback references to `jarvis_data.db` at the root.
+   - **Issue**: While `memory.py` and `memory_graph.py` write to `data/jarvis.db`, legacy modules (`learning.py`, `tracking.py`, `evolution.py`) previously contained fallback references to the legacy root database.
    - **Risk**: Database operations can fail or write metrics into disconnected database files if legacy scripts are triggered directly.
    - **Status**: `db.py` was introduced to unify connections to `data/jarvis.db`, but legacy scripts must be permanently refactored to consume `db.py`.
 
@@ -918,5 +945,5 @@ classDiagram
 
 1. **Modularize `server.py`**: Decompose the 5,700-line monolith into dedicated routers and controllers within an `app/` package structure.
 2. **Complete Native STT Migration**: Finalize the deprecation of Chrome's Web Speech API by making the native `EarDaemon` (`spike/ear_spike`) the unconditional default across all browsers.
-3. **Unify Legacy SQLite Databases**: Delete any residual references to `jarvis_data.db` and enforce `db.py` as the sole database accessor across all tools.
+3. **Unify Legacy SQLite Databases**: Enforce `db.py` as the sole database accessor across all tools, with canonical storage in `data/jarvis.db`.
 4. **Sandboxed Terminal Execution**: Transition Work Mode terminal execution from direct AppleScript Terminal windows to an isolated pseudo-terminal (pty) or headless container for granular process control and security.

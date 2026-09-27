@@ -59,6 +59,14 @@ from memory import (
     get_goal_progress,
 )
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
+from gev_bridge import (
+    build as gev_build,
+    handle_inbound as gev_inbound,
+    validate as gev_validate,
+    gev as GEV_BRIDGE,
+    resolve_result as gev_resolve,
+    legacy_prompt_block as gev_prompt_block,
+)
 from dispatch_registry import DispatchRegistry
 from planner import TaskPlanner, detect_planning_mode, BYPASS_PHRASES
 import stt
@@ -649,12 +657,7 @@ CRITICAL: When the user asks about their SCREEN, what's RUNNING, or what they're
 - [ACTION:CREATE_NOTE] title ||| body — create a new Apple Note. For saving plans, ideas, lists.
   "save that as a note" → [ACTION:CREATE_NOTE] Day Plan March 19 ||| Morning: client calls. Afternoon: TikTok dashboard. Evening: FixO improvements.
 - [ACTION:READ_NOTE] title search — read an existing Apple Note by title keyword.
-- [ACTION:GEV_FLY] location — fly 3D planetary camera to any city, country, landmark, or coordinates on Earth (e.g. [ACTION:GEV_FLY] Tokyo, [ACTION:GEV_FLY] New York, [ACTION:GEV_FLY] Dubai).
-- [ACTION:GEV_TRACK] target_id ||| flight_or_satellite — lock and track a live commercial flight or orbital satellite (e.g. [ACTION:GEV_TRACK] ISS ||| satellite, [ACTION:GEV_TRACK] UAL123 ||| flight).
-- [ACTION:GEV_SENSOR] mode — switch tactical visual sensors (flir, nvg, surveillance, noir, or normal) (e.g. [ACTION:GEV_SENSOR] flir, [ACTION:GEV_SENSOR] nvg).
-- [ACTION:GEV_VIEW] mode — switch viewport presentation ("globe", "core", or "pip") (e.g. [ACTION:GEV_VIEW] globe, [ACTION:GEV_VIEW] core, [ACTION:GEV_VIEW] pip).
-- [ACTION:GEV_RESET] — zoom out camera to full orbital globe overview.
-- [ACTION:GEV_LAYER] layer_name ||| on_or_off — toggle planetary data layers: flights, satellites, earthquakes, weather, cctv (e.g. [ACTION:GEV_LAYER] flights ||| on).
+{gev_catalogue}
 
 You use a coding workspace as your tool to build, research, and write code — but YOU are the one doing the work. Never say "the coding workspace did X" or "the tool is asking" — say "I built X", "I'm checking on that", "I found X". You ARE the intelligence. The tool is just your hands.
 
@@ -1701,6 +1704,31 @@ async def synthesize_speech(text: str) -> Optional[bytes]:
         pass
     return None
 
+async def speak_over_ws(ws, text: str) -> None:
+    """
+    Deliver a line out of turn. Used by corrections the engine can only learn
+    after the model has already spoken its confirmation.
+    """
+    if ws is None:
+        log.info("GEV (no viewport): %s", text)
+        return
+    try:
+        # Show it first: synthesis can take a second or fail outright, and a
+        # correction that never appears is the silence this whole path replaced.
+        await ws.send_json({"type": "chat_event", "text": text, "role": "assistant"})
+    except Exception:
+        pass
+    try:
+        audio = await synthesize_speech(strip_markdown_for_tts(text))
+        if audio:
+            await ws.send_json({"type": "status", "state": "speaking"})
+            await ws.send_json(
+                {"type": "audio", "data": base64.b64encode(audio).decode(), "text": text}
+            )
+    except Exception as exc:
+        log.debug("GEV speech unavailable: %s", exc)
+
+
 
 
 
@@ -1754,6 +1782,7 @@ Instructions:
             known_projects=format_projects_for_prompt(projects),
             user_name=USER_NAME,
             project_dir=PROJECT_DIR,
+            gev_catalogue=gev_prompt_block(),
         )
         if lookup_status:
             system += f"\n\nACTIVE LOOKUPS:\n{lookup_status}\nIf asked about progress, report this status."
@@ -1902,6 +1931,7 @@ Instructions:
             known_projects=format_projects_for_prompt(projects),
             user_name=USER_NAME,
             project_dir=PROJECT_DIR,
+            gev_catalogue=gev_prompt_block(),
         )
         if lookup_status:
             system += f"\n\nACTIVE LOOKUPS:\n{lookup_status}\nIf asked about progress, report this status."
@@ -4312,6 +4342,10 @@ async def voice_handler(ws: WebSocket):
                     await ws.send_json({"type": "text", "text": response_text})
                 continue
 
+            # ── God's Eye View: command results, suggestions, chip taps ──
+            if await gev_inbound(ws, msg, speak=lambda t: speak_over_ws(ws, t)):
+                continue
+
             # ── Playback state reports (Phase 1.5: barge-in support) ──
             if msg.get("type") == "playback_state":
                 playback["active"] = bool(msg.get("playing"))
@@ -4766,59 +4800,15 @@ async def voice_handler(ws: WebSocket):
                             from actions import open_local_folder
                             res = await open_local_folder(action.get("target", ""))
                             response_text = res.get("confirmation", "Opening folder in Finder, sir.")
-                        elif action["action"] == "gev_view":
-                            mode = action.get("target", "globe")
-                            response_text = "Returning tactical display to core display, sir." if mode == "core" else f"Switching tactical display to {mode} view, sir."
-                            try:
-                                await ws.send_json({"type": "gev_action", "action": "view", "mode": mode})
-                            except Exception:
-                                pass
-                        elif action["action"] == "gev_fly":
-                            loc = action.get("target", "San Francisco")
-                            response_text = f"Navigating planetary optics to {loc}, sir."
-                            try:
-                                await ws.send_json({"type": "gev_action", "action": "fly", "target": loc})
-                            except Exception:
-                                pass
-                        elif action["action"] == "gev_track":
-                            target = action.get("target", "")
-                            t_id = target
-                            t_type = "flight"
-                            if "|||" in target:
-                                t_id, _, t_type = target.partition("|||")
-                                t_id = t_id.strip()
-                                t_type = t_type.strip()
-                            response_text = f"Target lock initiated on {t_id}, sir."
-                            try:
-                                await ws.send_json({"type": "gev_action", "action": "track", "target": t_id, "track_type": t_type})
-                            except Exception:
-                                pass
-                        elif action["action"] == "gev_sensor":
-                            mode = action.get("target", "flir")
-                            response_text = f"Switching sensor optics to {mode} mode, sir."
-                            try:
-                                await ws.send_json({"type": "gev_action", "action": "sensor", "mode": mode})
-                            except Exception:
-                                pass
-                        elif action["action"] == "gev_reset":
-                            response_text = "Resetting viewport to global orbital perspective, sir."
-                            try:
-                                await ws.send_json({"type": "gev_action", "action": "reset"})
-                            except Exception:
-                                pass
-                        elif action["action"] == "gev_layer":
-                            target = action.get("target", "")
-                            layer = target
-                            enabled = True
-                            if "|||" in target:
-                                layer, _, st = target.partition("|||")
-                                layer = layer.strip()
-                                enabled = st.strip().lower() not in ("off", "disable", "false", "0")
-                            response_text = f"Planetary layer {layer} updated, sir."
-                            try:
-                                await ws.send_json({"type": "gev_action", "action": "layer", "layer": layer, "enabled": enabled})
-                            except Exception:
-                                pass
+                        elif action["action"].startswith("gev_"):
+                            # One path for every geospatial verb: build from the
+                            # contract, validate before sending, await the engine's
+                            # answer, and speak that instead of a promise.
+                            _gev_ok, response_text = await GEV_BRIDGE.dispatch(
+                                ws, action["action"], action.get("target", "")
+                            )
+                            if not _gev_ok:
+                                log.warning("GEV command rejected: %s", response_text)
                         else:
                             response_text = "Understood, sir."
                     else:
@@ -4938,18 +4928,19 @@ async def voice_handler(ws: WebSocket):
                                         response_text = "Updating your calendar, sir."
                                     elif action_type == "browse":
                                         response_text = f"Opening that for you, sir."
-                                    elif action_type == "gev_fly":
-                                        response_text = f"Navigating planetary optics to {embedded_action['target']}, sir."
-                                    elif action_type == "gev_track":
-                                        response_text = f"Locking planetary telemetry on {embedded_action['target']}, sir."
-                                    elif action_type == "gev_sensor":
-                                        response_text = f"Sensor optics set to {embedded_action['target']} mode, sir."
-                                    elif action_type == "gev_view":
-                                        response_text = f"Tactical viewport set to {embedded_action['target']} view, sir."
-                                    elif action_type == "gev_reset":
-                                        response_text = "Resetting viewport to global orbit, sir."
-                                    elif action_type == "gev_layer":
-                                        response_text = "Updating planetary intelligence layer, sir."
+                                    elif action_type.startswith("gev_"):
+                                        # Validate against the contract BEFORE promising
+                                        # anything. The old chain confirmed all six verbs
+                                        # unconditionally, three of which GEV rejects.
+                                        _g_act, _g_args, _g_note = gev_build(
+                                            action_type, embedded_action.get("target", "")
+                                        )
+                                        _g_ok, _g_reason = gev_validate(_g_act, _g_args)
+                                        if _g_ok:
+                                            response_text = GEV_BRIDGE.ack(_g_act, _g_args) + ", sir."
+                                        else:
+                                            response_text = f"That I cannot do, sir: {_g_reason}"
+                                            embedded_action["rejected"] = _g_reason
                                     else:
                                         response_text = "Right away, sir."
 
@@ -4960,7 +4951,9 @@ async def voice_handler(ws: WebSocket):
                                     target_low = embedded_action["target"].lower()
                                     if any(k in target_low for k in ("gods eye", "god's eye", "gev", "globe view")):
                                         if ws:
-                                            asyncio.create_task(ws.send_json({"type": "gev_action", "action": "view", "mode": "core"}))
+                                            asyncio.create_task(
+                                                ws.send_json({"type": "gev_viewport", "mode": "core"})
+                                            )
                                     else:
                                         from actions import close_macos_app
                                         asyncio.create_task(close_macos_app(embedded_action["target"]))
@@ -5112,38 +5105,31 @@ async def voice_handler(ws: WebSocket):
                                             except Exception:
                                                 pass
                                     asyncio.create_task(_read_and_report(embedded_action["target"].strip(), ws))
-                                elif embedded_action["action"] == "gev_fly":
-                                    if ws:
-                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "fly", "target": embedded_action["target"].strip()}))
-                                elif embedded_action["action"] == "gev_track":
-                                    target = embedded_action["target"].strip()
-                                    t_id = target
-                                    t_type = "flight"
-                                    if "|||" in target:
-                                        t_id, _, t_type = target.partition("|||")
-                                        t_id = t_id.strip()
-                                        t_type = t_type.strip()
-                                    if ws:
-                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "track", "target": t_id, "track_type": t_type}))
-                                elif embedded_action["action"] == "gev_sensor":
-                                    if ws:
-                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "sensor", "mode": embedded_action["target"].strip().lower()}))
-                                elif embedded_action["action"] == "gev_view":
-                                    if ws:
-                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "view", "mode": embedded_action["target"].strip().lower()}))
-                                elif embedded_action["action"] == "gev_reset":
-                                    if ws:
-                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "reset"}))
-                                elif embedded_action["action"] == "gev_layer":
-                                    target = embedded_action["target"].strip()
-                                    layer = target
-                                    enabled = True
-                                    if "|||" in target:
-                                        layer, _, st = target.partition("|||")
-                                        layer = layer.strip()
-                                        enabled = st.strip().lower() not in ("off", "disable", "false", "0")
-                                    if ws:
-                                        asyncio.create_task(ws.send_json({"type": "gev_action", "action": "layer", "layer": layer, "enabled": enabled}))
+                                elif embedded_action["action"].startswith("gev_"):
+                                    # The confirmation was already spoken with the model's
+                                    # reply, so a failure has to be corrected out of turn
+                                    # instead of left standing as a promise.
+                                    if ws and not embedded_action.get("rejected"):
+                                        async def _gev_and_report(verb, target, _ws):
+                                            _ok, _line = await GEV_BRIDGE.dispatch(_ws, verb, target)
+                                            if _ok:
+                                                log.info("GEV: %s", _line)
+                                                return
+                                            log.warning("GEV command failed: %s", _line)
+                                            _audio = await synthesize_speech(strip_markdown_for_tts(_line))
+                                            if _audio and _ws:
+                                                try:
+                                                    await _ws.send_json({"type": "status", "state": "speaking"})
+                                                    await _ws.send_json({"type": "audio", "data": base64.b64encode(_audio).decode(), "text": _line})
+                                                except Exception:
+                                                    pass
+                                        asyncio.create_task(
+                                            _gev_and_report(
+                                                embedded_action["action"],
+                                                embedded_action.get("target", ""),
+                                                ws,
+                                            )
+                                        )
 
                 # Update history
                 history.append({"role": "user", "content": user_text})

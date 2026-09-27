@@ -57,7 +57,16 @@ frontend/dist/
 .vite/
 frontend/.vite/
 helpers/fixo_ear
-spike/
+# God's Eye View is a nested clone of a third-party repo. Its source is
+# reproduced by scripts/gev-bootstrap.sh from patches/, so the checkout itself
+# stays out of git — but the rest of spike/ is FixO's own work and is tracked.
+spike/gods-eye-view/
+spike/ear_spike
+spike/*.wav
+build/
+.swift_cache/
+test_glow
+
 
 # Operating System & Editors
 .DS_Store
@@ -67,3 +76,4 @@ spike/
 .idea/
 .zed/
 
+patches/files/

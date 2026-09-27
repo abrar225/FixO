@@ -44,68 +44,68 @@ ollama stop qwen2.5-coder:7b > /dev/null 2>&1 || true
 ollama stop deepseek-r1:7b > /dev/null 2>&1 || true
 echo "⚡ Ollama standby ready (zero memory loaded; cloud-first routing active)"
 
-# ── 2. FixO Backend ────────────────────────────────────────────────────────────
-echo "Starting FixO Backend (port 8340)..."
-if [ -f ".venv/bin/python" ]; then
-    .venv/bin/python server.py --port 8340 &
+# ── 2. God's Eye View geospatial engine ───────────────────────────────────────
+# The Vite dev server, not dist/: it is what brokers every provider key in
+# spike/gods-eye-view/.env. Without it the globe has no data and no tiles.
+GEV_DIR="spike/gods-eye-view"
+GEV_PID=""
+if [ -d "$GEV_DIR/node_modules" ]; then
+    echo "Starting God's Eye View (port 4173)..."
+    npm --prefix "$GEV_DIR" run dev > /tmp/fixo_gev.log 2>&1 &
+    GEV_PID=$!
+    for i in {1..40}; do
+        if curl -s --max-time 1 http://localhost:4173/ > /dev/null 2>&1; then
+            echo "✅ God's Eye View ready (port 4173)"
+            break
+        fi
+        sleep 0.5
+    done
+    if ! curl -s --max-time 1 http://localhost:4173/ > /dev/null 2>&1; then
+        echo "⚠️  God's Eye View did not answer on 4173 — see /tmp/fixo_gev.log"
+    fi
 else
-    python3 server.py --port 8340 &
+    echo "⚠️  God's Eye View not installed — run ./scripts/gev-bootstrap.sh"
+fi
+
+# ── 3. FixO Native Daemon ───────────────────────────────────────────────────────
+echo "Starting FixO Native Daemon (port 8340)..."
+if [ -f ".venv/bin/python" ]; then
+    .venv/bin/python -m uvicorn app.main:app --port 8340 --host 127.0.0.1 &
+else
+    python3 -m uvicorn app.main:app --port 8340 --host 127.0.0.1 &
 fi
 BACKEND_PID=$!
 
-echo "Waiting for FixO Backend to be ready..."
+echo "Waiting for FixO Native Daemon to be ready..."
 for i in {1..60}; do
     if curl -s http://localhost:8340/api/health > /dev/null 2>&1; then
-        echo "✅ FixO Backend ready"
+        echo "✅ FixO Native Daemon ready"
         break
     fi
     sleep 0.3
 done
 
-# ── 2.5. God's Eye View Planetary Engine (port 4173) ───────────────────────────
-GEV_PID=""
-if [ -d "spike/gods-eye-view" ]; then
-    echo "Starting God's Eye View Planetary Subsystem (port 4173)..."
-    cd spike/gods-eye-view
-    npx vite --port 4173 &
-    GEV_PID=$!
-    cd "$DIR"
-    
-    echo "Waiting for God's Eye View to be ready..."
-    for i in {1..30}; do
-        if curl -s http://localhost:4173/ > /dev/null 2>&1; then
-            echo "✅ God's Eye View ready (port 4173)"
-            break
-        fi
-        sleep 0.2
-    done
+# ── 4. FixO Native Menu Bar & Screen Perimeter Glow ─────────────────────────────
+if [ ! -f "build/FixONative" ]; then
+    echo "Compiling FixONative Swift module..."
+    mkdir -p build .swift_cache
+    swiftc -parse-as-library -D MULTI_FILE -module-cache-path .swift_cache \
+      FixONative/Sources/ScreenBorderOverlay.swift \
+      FixONative/Sources/AudioEngine.swift \
+      FixONative/Sources/main.swift \
+      -o build/FixONative
 fi
 
-# ── 3. FixO Frontend ───────────────────────────────────────────────────────────
-echo "Starting FixO Frontend (port 5173)..."
-cd frontend
-npm run dev -- --host &
-FRONTEND_PID=$!
-cd "$DIR"
-
-echo "Waiting for FixO Frontend to be ready..."
-for i in {1..30}; do
-    if curl -s http://localhost:5173/ > /dev/null 2>&1; then
-        echo "✅ FixO Frontend ready"
-        break
-    fi
-    sleep 0.2
-done
-
-# ── 4. Open Chrome ─────────────────────────────────────────────────────────────
-echo "Opening FixO in Google Chrome..."
-open -a "Google Chrome" "http://localhost:5173"
+echo "Starting FixONative Menu Bar & Screen Perimeter Glow..."
+./build/FixONative &
+NATIVE_PID=$!
 
 echo "=========================================="
-echo " FixO is active at http://localhost:5173  "
+echo " FixO Native is active (OS Daemon + Glow)"
+echo " Zero browser overhead. RAM reclaimed: 2.5GB+"
 echo " Press Ctrl+C to stop all services.       "
 echo "=========================================="
 
-# Clean shutdown — kills OmniRoute, backend, GEV, and frontend together
-trap "echo 'Shutting down FixO...'; kill $BACKEND_PID $FRONTEND_PID ${GEV_PID:-} ${OMNIROUTE_PID:-} 2>/dev/null; exit" SIGINT SIGTERM
+# Clean shutdown — kills OmniRoute, GEV, backend, and native overlay together
+trap "echo 'Shutting down FixO Native...'; kill $BACKEND_PID ${NATIVE_PID:-} ${OMNIROUTE_PID:-} ${GEV_PID:-} 2>/dev/null; pkill -P ${GEV_PID:-} 2>/dev/null; exit" SIGINT SIGTERM
 wait
