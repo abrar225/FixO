@@ -13,7 +13,7 @@
  * evaluate the literal in an isolated Function scope, and write JSON. Nothing
  * from GEV's runtime executes.
  */
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -91,6 +91,38 @@ function grab(key, name, { optional = false } = {}) {
 
 const asEntries = (v) => (v instanceof Map ? Object.fromEntries(v) : v);
 const asList = (v) => (v instanceof Set ? [...v] : Array.isArray(v) ? v : [...v]);
+
+// God's Eye View is a nested clone reproduced by scripts/gev-bootstrap.sh, so a
+// fresh checkout legitimately has no upstream source to read. The committed
+// contract is still authoritative — verify it stands up on its own and say so,
+// rather than throwing a stack trace at the first person to clone the repo.
+const sourcesPresent = Object.values(SOURCES).every(existsSync);
+if (!sourcesPresent) {
+  const check = process.argv.includes('--check');
+  if (!check) {
+    console.error("God's Eye View is not checked out yet.");
+    console.error('Run ./scripts/gev-bootstrap.sh, then re-run this.');
+    process.exit(1);
+  }
+  let committed;
+  try {
+    committed = JSON.parse(readFileSync(OUT, 'utf8'));
+  } catch {
+    console.error('config/gev_contract.json is missing and GEV is not checked out.');
+    console.error('Run ./scripts/gev-bootstrap.sh (it will clone, patch and regenerate).');
+    process.exit(1);
+  }
+  const count = committed.actions?.length ?? 0;
+  if (!count || committed._meta?.action_count !== count) {
+    console.error('config/gev_contract.json is internally inconsistent (action_count mismatch).');
+    process.exit(1);
+  }
+  console.log(
+    `GEV contract: ${count} actions, self-consistent. Skipped source comparison ` +
+    `(upstream not checked out — run ./scripts/gev-bootstrap.sh to enable the drift gate).`
+  );
+  process.exit(0);
+}
 
 console.log('Reading GEV command contract from source...');
 const tools = grab('tools', 'GEV_REALTIME_TOOLS');
