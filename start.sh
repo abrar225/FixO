@@ -63,6 +63,28 @@ if [ -d "$GEV_DIR/node_modules" ]; then
     if ! curl -s --max-time 1 http://localhost:4173/ > /dev/null 2>&1; then
         echo "⚠️  God's Eye View did not answer on 4173 — see /tmp/fixo_gev.log"
     fi
+
+    # The dev server is the only thing that brokers provider keys, so if it dies
+    # later the globe does not error — it just quietly stops answering, and every
+    # command looks like a FixO bug. Watch for it and bring it back.
+    (
+        misses=0
+        while true; do
+            sleep 15
+            if curl -s --max-time 2 http://localhost:4173/ > /dev/null 2>&1; then
+                misses=0
+                continue
+            fi
+            misses=$((misses + 1))
+            if [ "$misses" -ge 2 ]; then
+                echo "⚠️  God's Eye View stopped answering — restarting the dev server."
+                npm --prefix "$GEV_DIR" run dev > /tmp/fixo_gev.log 2>&1 &
+                GEV_PID=$!
+                misses=0
+            fi
+        done
+    ) &
+    WATCHDOG_PID=$!
 else
     echo "⚠️  God's Eye View not installed — run ./scripts/gev-bootstrap.sh"
 fi
@@ -101,5 +123,5 @@ echo "=========================================="
 
 # Clean shutdown — kills OmniRoute, GEV, backend, and the native app together.
 # The app is launched with `open`, so it is not our child: match it by name too.
-trap "echo 'Shutting down FixO Native...'; kill $BACKEND_PID ${OMNIROUTE_PID:-} ${GEV_PID:-} 2>/dev/null; pkill -P ${GEV_PID:-} 2>/dev/null; pkill -x FixO 2>/dev/null; exit" SIGINT SIGTERM
+trap "echo 'Shutting down FixO Native...'; kill $BACKEND_PID ${OMNIROUTE_PID:-} ${GEV_PID:-} ${WATCHDOG_PID:-} 2>/dev/null; pkill -P ${GEV_PID:-} 2>/dev/null; pkill -x FixO 2>/dev/null; exit" SIGINT SIGTERM
 wait

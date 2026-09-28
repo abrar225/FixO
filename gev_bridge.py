@@ -586,21 +586,33 @@ def _normalize_args(c: Contract, action: str, args: dict) -> tuple[dict, Optiona
 
 
 class _Pending:
-    """Correlates a command with the client's later gev_result frame."""
+    """
+    Correlates a command with the client's later gev_result frame.
+
+    Each future remembers which socket was asked, so a viewport that disappears
+    can fail its own commands immediately. Without that, closing the globe leaves
+    every in-flight command waiting out the full timeout before FixO admits it
+    never heard anything — the one place where being polite is worse than being
+    quick.
+    """
 
     def __init__(self) -> None:
-        self._futures: dict[str, asyncio.Future] = {}
+        self._futures: dict[str, tuple[asyncio.Future, object]] = {}
 
-    def create(self, loop: asyncio.AbstractEventLoop) -> tuple[str, asyncio.Future]:
+    def create(self, loop: asyncio.AbstractEventLoop, target=None) -> tuple[str, asyncio.Future]:
         import uuid
 
         cid = f"cmd_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-        self._futures[cid] = loop.create_future()
-        return cid, self._futures[cid]
+        fut = loop.create_future()
+        self._futures[cid] = (fut, target)
+        return cid, fut
 
     def resolve(self, cid: str, payload: dict) -> None:
-        fut = self._futures.pop(cid, None)
-        if fut is None or fut.done():
+        entry = self._futures.pop(cid, None)
+        if entry is None:
+            return
+        fut = entry[0]
+        if fut.done():
             return
         result = payload.get("result") or {}
         if payload.get("ok"):
@@ -616,8 +628,17 @@ class _Pending:
         else:
             fut.set_exception(RuntimeError(payload.get("error") or "command failed"))
 
+    def cancel_for(self, target, reason: str = "the geospatial viewport went away") -> int:
+        """Fail everything outstanding on one connection. Returns how many."""
+        ids = [cid for cid, (_, sock) in self._futures.items() if sock is target]
+        for cid in ids:
+            fut, _ = self._futures.pop(cid)
+            if not fut.done():
+                fut.set_exception(RuntimeError(reason))
+        return len(ids)
+
     def cancel_all(self) -> None:
-        for fut in self._futures.values():
+        for fut, _ in self._futures.values():
             if not fut.done():
                 fut.cancel()
         self._futures.clear()
@@ -713,6 +734,9 @@ hosts = _Hosts()
 def release_host(ws) -> None:
     """Call when a connection drops: it can neither show nor execute a globe."""
     hosts.unlisten(ws)
+    stranded = pending.cancel_for(ws)
+    if stranded:
+        log.info("Failed %d in-flight command(s) on a closed viewport.", stranded)
 
 
 # ── Execution ────────────────────────────────────────────────────────────────
@@ -789,7 +813,7 @@ class GevBridge:
 
         try:
             loop = asyncio.get_running_loop()
-            cid, fut = pending.create(loop)
+            cid, fut = pending.create(loop, target)
             await target.send_json(
                 {"type": "gev_command", "id": cid, "action": action, "args": args}
             )

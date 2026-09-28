@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1128,3 +1129,31 @@ def test_a_streaming_viewport_claims_itself_without_being_told_to():
 def test_the_ear_mangles_words_and_the_globe_still_listens(heard, target):
     hit = fast_intent(heard)
     assert hit == {"action": "gev_view", "target": target}, heard
+
+
+def test_a_command_in_flight_when_the_viewport_dies_fails_at_once():
+    """
+    Closing the globe must not leave FixO waiting out the whole timeout for an
+    answer that can no longer arrive from anywhere.
+    """
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+
+    async def run():
+        task = asyncio.create_task(GevBridge().send(speaker, "zoom_to_globe", {}))
+        cmd = None
+        for _ in range(500):
+            cmd = next((f for f in host.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                break
+            await asyncio.sleep(0.002)
+        assert cmd, "the command never reached the host"
+        started = time.monotonic()
+        release_host(host)          # the window closes mid-command
+        outcome = await task
+        return outcome, time.monotonic() - started
+
+    (ok, _result, error), elapsed = asyncio.run(run())
+    assert ok is False
+    assert "went away" in error, error
+    assert elapsed < 1.0, f"should fail immediately, took {elapsed:.1f}s"
