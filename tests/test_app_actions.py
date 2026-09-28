@@ -343,3 +343,36 @@ async def test_permission_preflight_checks():
         assert key in results
         assert "status" in results[key]
         assert "name" in results[key]
+
+
+@pytest.mark.asyncio
+async def test_permission_preflight_does_not_open_the_apps_it_is_checking(monkeypatch):
+    """
+    This ran at every startup and opened Mail, Notes and Calendar to ask them a
+    question — `tell application "Mail"` launches Mail. A permission check that
+    summons the app it is checking is not a check worth making, and it is exactly
+    what the user saw on their desktop every time FixO started.
+
+    A closed app must report "not_running" and stay closed.
+    """
+    import applescript
+    from applescript import PERMISSION_PROBES
+
+    asked = []
+
+    async def fake_running(name):
+        asked.append(name)
+        return False  # pretend everything is shut
+
+    monkeypatch.setattr(applescript, "app_is_running", fake_running)
+    results = await applescript.check_permissions_preflight(timeout=1.0)
+
+    assert {"mail", "notes", "calendar"} <= {
+        k for k, v in results.items() if v["status"] == "not_running"
+    }, results
+    assert set(asked) >= {"Mail", "Notes", "Calendar"}, "the guard was skipped entirely"
+
+    # Every probe that could launch something must declare the app it checks.
+    for key, probe in PERMISSION_PROBES.items():
+        if "tell application" in probe["script"] and key != "system":
+            assert probe.get("probe_app"), f"{key} can launch its app again"

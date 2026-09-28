@@ -2329,6 +2329,11 @@ async def lifespan(application: FastAPI):
         from applescript import check_permissions_preflight
         perm_results = await check_permissions_preflight(timeout=2.0)
         for svc, info in perm_results.items():
+            if info["status"] == "not_running":
+                # The app is simply shut — FixO did not open it to find out, and
+                # there is nothing for the user to grant. Not a warning.
+                log.info(f"macOS permission check skipped: {info['name']} is not running")
+                continue
             if info["status"] != "granted":
                 log.warning(f"⚠️ macOS Permission Notice for {info['name']}: {info.get('guidance')}")
                 record_activity(

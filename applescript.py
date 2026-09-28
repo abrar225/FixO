@@ -188,6 +188,10 @@ async def run_applescript(
         return False, "", str(exc)
 
 
+# Each probe asks the app something, and `tell application "X"` launches X. So a
+# probe is only run when that app is already open: checking whether FixO may read
+# your mail by opening your mail client is not a check worth making, and this one
+# ran at every startup. A closed app reports "not_running", which is the truth.
 PERMISSION_PROBES = {
     "system": {
         "name": "System Events",
@@ -196,16 +200,19 @@ PERMISSION_PROBES = {
     },
     "calendar": {
         "name": "Calendar",
+        "probe_app": "Calendar",
         "script": 'tell application "Calendar" to return name of first calendar',
         "guidance": "Grant Calendar access in System Settings -> Privacy & Security -> Calendars.",
     },
     "mail": {
         "name": "Mail",
+        "probe_app": "Mail",
         "script": 'tell application "Mail" to return count of accounts',
         "guidance": "Grant Automation access for Mail in System Settings -> Privacy & Security -> Automation.",
     },
     "notes": {
         "name": "Notes",
+        "probe_app": "Notes",
         "script": 'tell application "Notes" to return count of folders',
         "guidance": "Grant Automation access for Notes in System Settings -> Privacy & Security -> Automation.",
     },
@@ -216,6 +223,15 @@ async def check_permissions_preflight(timeout: float = 3.0) -> Dict[str, Dict[st
     """Run non-blocking pre-flight permission checks for macOS integrations."""
     results = {}
     for key, probe in PERMISSION_PROBES.items():
+        app = probe.get("probe_app")
+        if app and not await app_is_running(app):
+            results[key] = {
+                "name": probe["name"],
+                "status": "not_running",
+                "details": f"{app} is closed — not launching it to test permission.",
+                "guidance": probe["guidance"],
+            }
+            continue
         ok, out, err = await run_applescript(
             probe["script"],
             timeout=timeout,

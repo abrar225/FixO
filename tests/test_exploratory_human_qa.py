@@ -172,8 +172,23 @@ class TestPhase4BrowserAndResearch:
 # Phase 5: Apple Productivity Ecosystem (Notes, Calendar, Mail)
 # ---------------------------------------------------------------------------
 
+live_apps = pytest.mark.skipif(
+    os.getenv("FIXO_LIVE_APP_TESTS") != "1",
+    reason="drives real Calendar/Mail/Notes — opt in with FIXO_LIVE_APP_TESTS=1",
+)
+
+
+@live_apps
 class TestPhase5ProductivityEcosystem:
-    """Test Apple Notes, Calendar conflict checking, and read-only Apple Mail."""
+    """
+    Test Apple Notes, Calendar conflict checking, and read-only Apple Mail.
+
+    Opt-in, because these are not unit tests: the notes case writes a real note
+    into the user's Apple Notes, and before FixO learned to check whether an app
+    is open before touching it, a routine `pytest` run popped Mail, Notes and
+    Calendar open on the desktop and left them there. A test suite that changes
+    what the user sees on screen every run is not a suite anyone will run.
+    """
 
     @pytest.mark.asyncio
     async def test_apple_notes_lifecycle(self):
