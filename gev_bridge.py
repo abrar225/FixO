@@ -1174,8 +1174,12 @@ async def handle_inbound(ws, msg: dict, *, speak=None) -> bool:
     """
     kind = msg.get("type")
     if kind in ("gev_telemetry", "gev_tracked_change"):
-        # Anything streaming camera state is a viewport, ready or not.
-        hosts.claim(ws)
+        # A camera stream proves this connection is a viewport, but it must not
+        # *re-order* the hosts: telemetry arrives continuously, so letting it
+        # claim would let a globe that happens to be animating steal the role
+        # back mid-command. Handover is gev_ready's job.
+        if not hosts.is_host(ws):
+            hosts.claim(ws)
         gev_state.note_telemetry(msg)
         return True
     if kind == "gev_ready":

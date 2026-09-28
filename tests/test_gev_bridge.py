@@ -1073,3 +1073,40 @@ def test_a_refusal_nested_in_a_successful_reply_is_still_a_refusal():
     assert "could not enable" in line.lower(), line
     assert gev_state.enabled_layers() == [], "a refused layer must not be remembered as on"
     gev_state.__init__()
+
+
+def test_an_animating_globe_cannot_steal_the_host_role_mid_command():
+    """
+    Telemetry is continuous. If a camera frame re-ordered the hosts, then which
+    viewport a command reached would depend on whether some *other* globe happened
+    to be turning at that instant — which is what "the probe passed, then failed,
+    then passed again" actually was.
+    """
+    first, second = FakeWS(), FakeWS()
+    hosts.claim(first)
+    hosts.claim(second)  # the newest viewport is the one the user just opened
+
+    asyncio.run(handle_inbound(second, {
+        "type": "gev_telemetry", "camera": {"lat": 1.0, "lon": 2.0, "altitude": 3000}
+    }))
+    assert hosts.active() is second
+
+    asyncio.run(handle_inbound(first, {
+        "type": "gev_telemetry", "camera": {"lat": 3.0, "lon": 4.0, "altitude": 5000}
+    }))
+    assert hosts.active() is second, "a camera stream must not drag the role back"
+
+    # An explicit re-arm still may take over: that is a deliberate handover.
+    asyncio.run(handle_inbound(first, {"type": "gev_ready"}))
+    assert hosts.active() is first
+    gev_state.__init__()
+
+
+def test_a_streaming_viewport_claims_itself_without_being_told_to():
+    """A host that never sends gev_ready still has to be reachable."""
+    ws = FakeWS()
+    asyncio.run(handle_inbound(ws, {
+        "type": "gev_telemetry", "camera": {"lat": 1.0, "lon": 2.0, "altitude": 3000}
+    }))
+    assert hosts.active() is ws
+    gev_state.__init__()
