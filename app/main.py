@@ -31,12 +31,20 @@ from app.audio.tts_worker import synthesize_speech
 from app.tools.terminal import HeadlessTerminalSession
 from app.tools.applescript import safe_osascript
 from ear_link import BargeGate, EarLink
+from fixo_actions import (
+    Context as ActionContext,
+    capability_catalogue as fixo_capability_catalogue,
+    extract_tags as fixo_extract_tags,
+    run as fixo_run,
+    strip_tags as fixo_strip_tags,
+)
 from gev_bridge import (
     handle_inbound as gev_inbound,
     run_tags as gev_run_tags,
     strip_tags as gev_strip_tags,
     release_host as gev_release_host,
     fast_intent as gev_fast_intent,
+    is_gev_action as gev_owns,
     gev as GEV_BRIDGE,
     full_prompt_block as gev_prompt_block,
     state_context as gev_state_context,
@@ -321,6 +329,33 @@ async def voice_endpoint(ws: WebSocket):
         )
         return None
 
+    async def run_capabilities(text: str) -> None:
+        """
+        Act on the [ACTION:...] tags the model asked for.
+
+        Geospatial tags are left to gev_bridge, which owns that surface — two
+        dispatchers driving one globe is how the two entry points drifted apart
+        before. Everything else goes through the shared capability table.
+        """
+        ctx = ActionContext(brain=brain, user_text=text)
+        for tag in fixo_extract_tags(text):
+            if gev_owns(tag["action"]) or tag["action"] in ("sleep", "wake"):
+                continue
+            result = await fixo_run(tag, ctx)
+            if result.text:
+                await _speak(result.text)
+            if result.card:
+                await ws.send_json({"type": "chat_event", "text": result.card,
+                                    "role": "assistant"})
+            if result.deferred is not None:
+                try:
+                    report = await result.deferred()
+                except Exception as exc:
+                    log.warning("Lookup failed: %s", exc)
+                    report = f"That lookup failed, sir: {exc}"
+                if report:
+                    await _speak(report)
+
     async def handle_text(user_text: str) -> None:
         """
         One utterance in, one answer out.
@@ -357,6 +392,8 @@ async def voice_endpoint(ws: WebSocket):
                 "content": (
                     "You are FixO, a British butler and macOS developer assistant. "
                     "Economy of language, max 1-2 sentences.\n\n"
+                    + fixo_capability_catalogue()
+                    + "\n\n"
                     + gev_prompt_block()
                     + ("\n\n" + gev_state_context() if gev_state_context() else "")
                 ),
@@ -365,7 +402,7 @@ async def voice_endpoint(ws: WebSocket):
         ]
 
         async def on_sentence(sentence: str):
-            clean = gev_strip_tags(sentence)
+            clean = gev_strip_tags(fixo_strip_tags(sentence))
             if not clean:
                 return
             audio_bytes = await synthesize_speech(clean)
@@ -390,8 +427,10 @@ async def voice_endpoint(ws: WebSocket):
         # contract; anything the engine rejects is spoken as a
         # correction rather than left as a promise.
         await gev_run_tags(ws, response_text, speak=_speak)
+        await run_capabilities(response_text)
 
-        await ws.send_json({"type": "chat_event", "text": gev_strip_tags(response_text)})
+        await ws.send_json({"type": "chat_event",
+                                 "text": gev_strip_tags(fixo_strip_tags(response_text))})
         await ws.send_json({"type": "status", "state": "idle"})
         await ipc_server.set_screen_glow(False)
 
