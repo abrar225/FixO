@@ -98,6 +98,25 @@ class CircuitBreaker:
 circuit_breaker = CircuitBreaker()
 
 
+async def app_is_running(app_name: str, timeout: float = 2.5) -> bool:
+    """
+    Is this app already open — without opening it to find out.
+
+    This has to ask System Events. `tell application "Mail" to ...` launches
+    Mail if it is closed, so a routine "what's in my inbox" would pop open Mail,
+    Notes and Calendar and leave them sitting there. Anything that reads from
+    another app should check here first and answer honestly when the app is shut
+    rather than summoning it.
+    """
+    script = (
+        'tell application "System Events" to return exists '
+        f'(first process whose name is "{app_name}")'
+    )
+    ok, stdout, _ = await run_applescript(script, timeout=timeout,
+                                          bridge_name="system", quiet=True)
+    return ok and stdout.strip().lower() == "true"
+
+
 async def run_applescript(
     script: str,
     timeout: float = DEFAULT_TIMEOUT,

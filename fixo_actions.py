@@ -229,6 +229,11 @@ def _check_calendar(action: dict, ctx: Context) -> ActionResult:
     async def report() -> str:
         import calendar_access
 
+        # Empty and unread are different answers. FixO does not open Calendar to
+        # look, so if it is shut the honest reply is that, not "nothing today".
+        if not await calendar_access.calendar_is_open():
+            return ("Calendar is closed, sir — I do not open it to look. "
+                    "Ask me to open it and I will read it.")
         events = await calendar_access.get_todays_events()
         if not events:
             return "Nothing scheduled today, sir."
@@ -241,6 +246,9 @@ def _check_mail(action: dict, ctx: Context) -> ActionResult:
     async def report() -> str:
         import mail_access
 
+        if not await mail_access.mail_is_open():
+            return ("Mail is closed, sir — I will not launch it just to look. "
+                    "Ask me to open Mail and I will read it.")
         unread = await mail_access.get_unread_messages(count=10)
         if not unread:
             return "Inbox is clear, sir."
@@ -254,6 +262,9 @@ def _read_note(action: dict, ctx: Context) -> ActionResult:
     async def report() -> str:
         import notes_access
 
+        if not await notes_access.notes_is_open():
+            return ("Notes is closed, sir — I do not open it to look. "
+                    "Ask me to open Notes and I will read it.")
         title = _target(action)
         if title:
             body = await notes_access.read_note(title)
@@ -276,6 +287,7 @@ def _create_note(action: dict, ctx: Context) -> ActionResult:
     async def report() -> str:
         import notes_access
 
+        # A write is the request itself, so Notes may come up for this one.
         made = await notes_access.create_apple_note(title, body)
         return ("Saved to Notes, sir." if made
                 else "Notes would not accept it, sir — likely the permission.")

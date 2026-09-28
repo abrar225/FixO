@@ -56,9 +56,15 @@ async def _is_calendar_running() -> bool:
     return ok and stdout.strip().lower() == "true"
 
 
-async def _ensure_calendar_running():
-    """No-op: do not auto-launch Calendar.app in background."""
-    pass
+async def calendar_is_open() -> bool:
+    """
+    Whether Calendar is already running. Never launches it.
+
+    Callers need this because an empty list means two very different things:
+    nothing scheduled, or the app is shut and nothing was read at all. Saying
+    "nothing scheduled" in the second case is a lie by omission.
+    """
+    return await _is_calendar_running()
 
 
 async def _fetch_calendar_events(cal_name: str, timeout: float = 8.0) -> list[dict]:
@@ -123,7 +129,8 @@ def _parse_applescript_date(s: str) -> datetime | None:
 async def refresh_cache():
     """Refresh the event cache. Called from background loop."""
     global _event_cache, _cache_time, USER_CALENDARS, _auto_discovered
-    await _ensure_calendar_running()
+    # Never launches Calendar to refresh. If it is shut there is nothing to read
+    # and the existing cache stands; _fetch_calendar_events guards per calendar.
 
     # Auto-discover calendars if none configured
     if not USER_CALENDARS and not _auto_discovered:
@@ -191,7 +198,6 @@ async def get_calendar_names() -> list[str]:
     """Get list of all calendar names."""
     if not await _is_calendar_running():
         return []
-    await _ensure_calendar_running()
     ok, stdout, _ = await run_applescript(
         'tell application "Calendar" to return name of every calendar',
         timeout=5.0,
@@ -248,9 +254,13 @@ def format_schedule_summary(events: list[dict]) -> str:
 
 
 async def create_calendar_event(title: str, time_str: str = "", duration_minutes: int = 30, description: str = "") -> dict:
-    """Create a new event in Apple Calendar via AppleScript."""
+    """Create a new event in Apple Calendar via AppleScript.
+
+    This one is allowed to bring Calendar up: the user asked for an event to be
+    written, so opening the calendar is the request rather than a side effect.
+    """
     import re
-    await _ensure_calendar_running()
+    await _launch_calendar()
 
     target_hour = 15
     target_minute = 0

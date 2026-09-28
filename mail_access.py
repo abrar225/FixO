@@ -16,20 +16,28 @@ from datetime import datetime
 
 log = logging.getLogger("jarvis.mail")
 
-_mail_launched = False
+from applescript import app_is_running, run_applescript
+
+MAIL_APP_NAME = "Mail"
 
 
-async def _ensure_mail_running():
-    """No-op: do not auto-launch Mail.app in background."""
-    pass
-
-
-from applescript import run_applescript
+async def mail_is_open() -> bool:
+    """Whether Mail is already running. Never launches it."""
+    return await app_is_running(MAIL_APP_NAME)
 
 
 async def _run_mail_script(script: str, timeout: float = 8.0) -> str:
-    """Run an AppleScript against Mail.app and return output."""
-    await _ensure_mail_running()
+    """
+    Run an AppleScript against Mail.app and return output.
+
+    Guarded, because `tell application "Mail"` launches Mail if it is closed.
+    Every function in this module is a read, and reading someone's inbox should
+    not pop open their mail client and leave it there. Ask for the app by name
+    and it opens like any other app.
+    """
+    if not await mail_is_open():
+        log.info("Mail is closed; not launching it to read. Ask to open Mail first.")
+        return ""
     ok, stdout, stderr = await run_applescript(script, timeout=timeout, bridge_name="mail")
     return stdout if ok else ""
 

@@ -59,6 +59,11 @@ def calls(monkeypatch):
             return {"confirmation": "Two nonstops, sir.", "markdown_card": "|a|\n|-|\n|b|"}
 
     class Calendar:
+        open = True
+
+        async def calendar_is_open(self):
+            return self.open
+
         async def get_todays_events(self):
             return seen.get("events", [{"title": "Standup", "start": "09:30"}])
 
@@ -66,6 +71,11 @@ def calls(monkeypatch):
             return "One event: Standup at 09:30."
 
     class Mail:
+        open = True
+
+        async def mail_is_open(self):
+            return self.open
+
         async def get_unread_messages(self, count=10):
             return seen.get("unread", [{"from": "bank"}] * 3)
 
@@ -73,6 +83,11 @@ def calls(monkeypatch):
             return f"{len(msgs)} unread."
 
     class Notes:
+        open = True
+
+        async def notes_is_open(self):
+            return self.open
+
         async def get_recent_notes(self, count=10, limit=None, quiet=False):
             return [{"title": "Shopping"}]
 
@@ -199,6 +214,24 @@ def test_mail_reports_and_stays_read_only(calls):
 def test_an_empty_inbox_is_not_reported_as_a_failure(calls):
     calls["unread"] = []
     assert "clear" in asyncio.run(act("check_mail").deferred()).lower()
+
+
+@pytest.mark.parametrize("action,module_name,expect", [
+    ("check_mail", "mail_access", "Mail is closed"),
+    ("check_calendar", "calendar_access", "Calendar is closed"),
+    ("read_note", "notes_access", "Notes is closed"),
+])
+def test_a_closed_app_says_closed_rather_than_empty(calls, action, module_name, expect):
+    """
+    "Nothing scheduled" and "I did not look, your calendar is shut" are different
+    sentences. The first one is a lie if the app was never open — and FixO does
+    not open these apps to look, so the second case is the common one.
+    """
+    import sys
+
+    sys.modules[module_name].open = False
+    out = asyncio.run(act(action).deferred())
+    assert expect in out, out
 
 
 def test_a_note_that_would_not_save_says_so(calls, monkeypatch):

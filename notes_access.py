@@ -13,11 +13,30 @@ import logging
 log = logging.getLogger("jarvis.notes")
 
 
-from applescript import run_applescript
+from applescript import app_is_running, run_applescript
+
+NOTES_APP_NAME = "Notes"
 
 
-async def _run_notes_script(script: str, timeout: float = 8.0, quiet: bool = False) -> str:
-    """Run an AppleScript against Notes.app."""
+async def notes_is_open() -> bool:
+    """Whether Notes is already running. Never launches it."""
+    return await app_is_running(NOTES_APP_NAME)
+
+
+async def _run_notes_script(script: str, timeout: float = 8.0, quiet: bool = False,
+                            allow_launch: bool = False) -> str:
+    """
+    Run an AppleScript against Notes.app.
+
+    Reads are guarded: `tell application "Notes"` launches Notes if it is closed,
+    so "what notes do I have" would open the app and leave it there. A write is
+    different — the user asked for a note to be made, so opening Notes is the
+    request, not a side effect. Hence allow_launch, which only create_apple_note
+    passes.
+    """
+    if not allow_launch and not await notes_is_open():
+        log.info("Notes is closed; not launching it to read.")
+        return ""
     ok, stdout, stderr = await run_applescript(
         script, timeout=timeout, bridge_name="notes", quiet=quiet
     )
@@ -137,7 +156,7 @@ tell application "Notes"
     return "OK"
 end tell
 '''
-    result = await _run_notes_script(script, timeout=10)
+    result = await _run_notes_script(script, timeout=10, allow_launch=True)
     if result == "OK":
         log.info(f"Created Apple Note: {title}")
         return True
