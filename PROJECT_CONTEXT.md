@@ -824,9 +824,9 @@ classDiagram
   { "type": "gev_command", "id": "cmd_...", "action": "set_visual_style", "args": { "style": "thermal" } }
   { "type": "gev_command", "id": "cmd_...", "action": "set_layer_visibility", "args": { "layerId": "flights", "enabled": true } }
   ```
-- **God's Eye View Viewport** (server -> host; presentation is host chrome, never a GEV command):
+- **God's Eye View Viewport** (server -> host; presentation is host chrome, never a GEV command. `host` names the receiver that should display the globe, so a browser tab defers to the native window instead of mounting a second one):
   ```json
-  { "type": "gev_viewport", "mode": "globe" }
+  { "type": "gev_viewport", "mode": "globe", "host": "self" }
   ```
 - **God's Eye View Suggestions** (server -> host; generated from live engine state and re-checked against the contract, so every item is executable):
   ```json
@@ -838,6 +838,8 @@ classDiagram
   { "type": "gev_result", "id": "cmd_...", "ok": false, "error": "Nothing matched \"XX999\"" }
   { "type": "gev_suggest" }
   { "type": "gev_invoke", "action": "zoom_to_globe", "args": {} }
+  { "type": "gev_host_listen" }
+  { "type": "gev_host_release" }
   { "type": "gev_telemetry", "camera": { "lat": 25.2, "lon": 55.27, "altitude": 900000 }, "tracked": null }
   { "type": "gev_tracked_change", "tracked": { "id": "BAW123", "name": "BAW123" } }
   { "type": "gev_ready" }

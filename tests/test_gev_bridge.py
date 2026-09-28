@@ -27,8 +27,11 @@ from gev_bridge import (
     extract_tags,
     fast_intent,
     gev_state,
+    handle_inbound,
+    hosts,
     is_gev_action,
     parse_args,
+    release_host,
     resolve_result,
     validate,
 )
@@ -39,7 +42,9 @@ REPO = Path(__file__).resolve().parents[1]
 @pytest.fixture(autouse=True)
 def _loaded():
     assert contract.ensure_loaded(), "config/gev_contract.json missing — run the extractor"
+    hosts.__init__()
     yield
+    hosts.__init__()
 
 
 # ── The contract file itself ─────────────────────────────────────────────────
@@ -722,3 +727,276 @@ def test_inbound_telemetry_feeds_the_shared_cache():
     assert gev_state.enabled_layers() == []
     gev_state.__init__()
     assert gev_state.snapshot() is None
+
+
+# ── Phase 3: the speaker and the viewport can be different connections ───────
+
+
+def _one_command(bridge, speaker, sockets, action="zoom_to_globe", args=None):
+    """
+    Start a command, wait until one of `sockets` receives it, answer on its
+    behalf, and return (outcome, frame, sockets_that_received_it).
+    """
+
+    async def run():
+        for w in sockets:
+            w.sent.clear()
+        task = asyncio.create_task(bridge.send(speaker, action, args or {}))
+        reached = []
+        for _ in range(500):
+            reached = [w for w in sockets
+                       if any(f.get("type") == "gev_command" for f in w.sent)]
+            if reached:
+                break
+            await asyncio.sleep(0.002)
+        else:
+            return await task, None, reached
+        frame = next(f for f in reached[0].sent if f.get("type") == "gev_command")
+        resolve_result({"id": frame["id"], "ok": True, "result": {"label": "done"}})
+        return await task, frame, reached
+
+    return asyncio.run(run())
+
+
+def test_a_command_drives_the_registered_host():
+    """The tab that spoke has no globe mounted; the native window does."""
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+    (ok, _, error), frame, reached = _one_command(GevBridge(), speaker, [speaker, host])
+    assert ok, error
+    assert reached == [host]
+    assert frame["type"] == "gev_command"
+    assert speaker.sent == []
+
+
+def test_without_a_host_the_speaker_is_still_tried():
+    speaker = FakeWS()
+    (ok, _, error), frame, reached = _one_command(GevBridge(), speaker, [speaker])
+    assert ok, error
+    assert reached == [speaker]
+
+
+def test_the_most_recent_claimant_wins():
+    speaker, old, fresh = FakeWS(), FakeWS(), FakeWS()
+    hosts.claim(old)
+    hosts.claim(fresh)
+    (ok, _, error), frame, reached = _one_command(GevBridge(), speaker, [speaker, old, fresh])
+    assert ok, error
+    assert reached == [fresh]
+
+
+def test_dropping_a_host_falls_back_to_the_speaker():
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+    release_host(host)
+    (ok, _, error), frame, reached = _one_command(GevBridge(), speaker, [speaker, host])
+    assert ok, error
+    assert reached == [speaker]
+
+
+def test_telemetry_and_ready_both_claim_the_viewport():
+    for frame_type in ("gev_ready", "gev_telemetry"):
+        hosts.__init__()
+        gev_state.__init__()
+        ws = FakeWS()
+        msg = {"type": frame_type}
+        if frame_type == "gev_telemetry":
+            msg["camera"] = {"lat": 1.0, "lon": 2.0, "altitude": 3000}
+        asyncio.run(handle_inbound(ws, msg))
+        assert hosts.active() is ws, frame_type
+
+    asyncio.run(handle_inbound(ws, {"type": "gev_host_release"}))
+    assert hosts.active() is None
+    gev_state.__init__()
+
+
+def test_viewport_open_tells_each_receiver_who_is_displaying_it():
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+    ok, line = asyncio.run(GevBridge().dispatch(speaker, "gev_view", "globe"))
+    assert ok, line
+    assert [f["type"] for f in speaker.sent] == ["gev_viewport"]
+    assert speaker.sent[0]["host"] == "native", "the tab must not mount a second globe"
+    assert host.sent[0]["host"] == "self"
+
+    hosts.__init__()
+    alone = FakeWS()
+    asyncio.run(GevBridge().dispatch(alone, "gev_view", "globe"))
+    assert alone.sent[0]["host"] == "self", "with no host registered the speaker mounts"
+
+
+def test_a_window_that_could_open_is_invited_before_it_can_execute():
+    """
+    A hidden WKWebView has no globe to drive yet, so it registers as a listener:
+    it is told to present, and only after gev_ready does it receive commands.
+    """
+    speaker, native = FakeWS(), FakeWS()
+    hosts.listen(native)
+
+    ok, line = asyncio.run(GevBridge().dispatch(speaker, "gev_view", "globe"))
+    assert ok, line
+    assert native.sent[0] == {"type": "gev_viewport", "mode": "globe", "host": "self"}
+    assert speaker.sent[0]["host"] == "native", "the tab must not mount its own iframe"
+
+    (cmd_ok, _, error), frame, reached = _one_command(GevBridge(), speaker, [speaker, native])
+    assert cmd_ok, error
+    assert reached == [speaker], "a listener that has not armed itself cannot run commands"
+
+    hosts.claim(native)
+    native.sent.clear()
+    (cmd_ok, _, error), frame, reached = _one_command(GevBridge(), speaker, [speaker, native])
+    assert cmd_ok, error
+    assert reached == [native]
+
+
+def test_closing_the_window_releases_the_globe_but_not_the_invitation():
+    speaker, native = FakeWS(), FakeWS()
+    hosts.claim(native)
+    asyncio.run(handle_inbound(native, {"type": "gev_host_release"}))
+    assert hosts.active() is None
+    assert native in hosts.listeners(), "the window can be opened again"
+
+    asyncio.run(GevBridge().dispatch(speaker, "gev_view", "globe"))
+    assert native.sent[-1]["host"] == "self"
+
+
+@pytest.mark.parametrize(
+    "phrase,action,target",
+    [
+        ("open god's eye view", "gev_view", "globe"),
+        ("show me the globe", "gev_view", "globe"),
+        ("switch to the tactical display", "gev_view", "globe"),
+        ("close the globe", "gev_view", "core"),
+        ("back to core", "gev_view", "core"),
+    ],
+)
+def test_viewport_phrases_are_direct_object_shaped(phrase, action, target):
+    hit = fast_intent(phrase)
+    assert hit == {"action": action, "target": target}, phrase
+
+
+@pytest.mark.parametrize(
+    "phrase,action",
+    [
+        # A trailing "on the globe" says where, not what: the verb still governs
+        # the thing before it. A greedy viewport rule used to open the window
+        # for every one of these.
+        ("switch to thermal on the globe", "set_visual_style"),
+        ("show the satellites on the globe", "set_layer_visibility"),
+        ("zoom in on the globe", "adjust_camera_zoom"),
+        ("track that flight over the globe", "select_nearest_aircraft"),
+    ],
+)
+def test_a_globe_suffix_does_not_turn_a_command_into_a_viewport(phrase, action):
+    hit = fast_intent(phrase)
+    assert hit is not None, phrase
+    assert hit["action"] == action, f"{phrase} -> {hit['action']}"
+
+
+def test_the_engine_echo_does_not_stutter_the_confirmation():
+    """
+    'thermal optics engaged thermal, sir.' is what happens when the acknowledgement
+    and the engine's echo are concatenated blindly. Economy of language is the
+    whole point of the voice, so the echo only earns a place when it says
+    something new.
+    """
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+
+    async def drive(action, target, result):
+        task = asyncio.create_task(GevBridge().dispatch(speaker, action, target))
+        cmd = None
+        for _ in range(500):
+            cmd = next((f for f in host.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                break
+            await asyncio.sleep(0.002)
+        assert cmd, f"{action} never reached the host"
+        host.sent.clear()
+        resolve_result({"id": cmd["id"], "ok": True, "result": result})
+        return await task
+
+    ok, line = asyncio.run(drive("set_visual_style", "style=thermal", {"style": "thermal"}))
+    assert ok and line == "thermal optics engaged, sir.", line
+
+    ok, line = asyncio.run(drive("fly_to_location", "Dubai", {"label": "Dubai"}))
+    assert ok and line.lower() == "set course for dubai, sir.", line
+
+    # A label the acknowledgement could not have known still gets spoken.
+    ok, line = asyncio.run(drive("stop_tracking", "", {"label": "BAW123 released"}))
+    assert ok and "baw123 released" in line.lower(), line
+
+
+def _answer_state(ws, state, timeout_loops=500):
+    """Resolve the get_current_view_state request a test just provoked."""
+
+    async def run():
+        for _ in range(timeout_loops):
+            cmd = next((f for f in ws.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                resolve_result({"id": cmd["id"], "ok": True, "result": state})
+                return
+            await asyncio.sleep(0.002)
+        raise AssertionError("no state request reached the viewport")
+
+    return run()
+
+
+VIEW = {
+    "camera": {"latitude": 25.2, "longitude": 55.3, "heightM": 9_000_000},
+    "style": "normal",
+    "tracked": None,
+    "layers": [{"id": "flights", "enabled": True, "count": 3}],
+}
+
+
+def test_entering_the_globe_offers_and_speaks_a_next_command():
+    spoken = []
+
+    async def speak(text):
+        spoken.append(text)
+
+    async def run():
+        ws = FakeWS()
+        await handle_inbound(ws, {"type": "gev_ready"}, speak=speak)
+        await _answer_state(ws, VIEW)
+        for _ in range(500):
+            if spoken:
+                break
+            await asyncio.sleep(0.002)
+        return ws
+
+    ws = asyncio.run(run())
+    frames = [f for f in ws.sent if f["type"] == "gev_suggestions"]
+    assert frames, "arming a viewport must push recommended commands"
+    items = frames[0]["suggestions"]
+    assert items, "and there must be something to recommend"
+    for item in items:
+        assert item["action"] in contract.names
+        ok, reason = validate(item["action"], item["args"])
+        assert ok, f"{item['action']}: {reason}"
+
+    assert spoken, "entering the globe should say so, and point at a next move"
+    assert "the globe is up" in spoken[0].lower()
+    assert items[0]["label"] in spoken[0]
+    gev_state.__init__()
+
+
+def test_recommendations_reach_every_surface_that_can_show_chips():
+    speaker, native = FakeWS(), FakeWS()
+    hosts.listen(native)
+
+    async def run():
+        await handle_inbound(speaker, {"type": "gev_suggest"})
+        await _answer_state(speaker, VIEW)
+        for _ in range(500):
+            if any(f.get("type") == "gev_suggestions" for f in native.sent):
+                break
+            await asyncio.sleep(0.002)
+
+    asyncio.run(run())
+    assert any(f.get("type") == "gev_suggestions" for f in speaker.sent)
+    assert any(f.get("type") == "gev_suggestions" for f in native.sent), (
+        "the window showing the globe needs the chips, not just the tab that asked"
+    )
+    gev_state.__init__()

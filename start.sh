@@ -86,13 +86,11 @@ for i in {1..60}; do
 done
 
 # ── 4. FixO Native Menu Bar & Screen Perimeter Glow ─────────────────────────────
-if [ ! -f "build/FixONative" ]; then
+if [ ! -f "build/FixONative" ] || [ -n "$(find FixONative/Sources -name '*.swift' -newer build/FixONative 2>/dev/null)" ]; then
     echo "Compiling FixONative Swift module..."
     mkdir -p build .swift_cache
     swiftc -parse-as-library -D MULTI_FILE -module-cache-path .swift_cache \
-      FixONative/Sources/ScreenBorderOverlay.swift \
-      FixONative/Sources/AudioEngine.swift \
-      FixONative/Sources/main.swift \
+      FixONative/Sources/*.swift \
       -o build/FixONative
 fi
 

@@ -67,6 +67,7 @@ from gev_bridge import (
     resolve_result as gev_resolve,
     full_prompt_block as gev_prompt_block,
     state_context as gev_state_context,
+    release_host as gev_release_host,
     is_gev_action as gev_owns,
     fast_intent as gev_fast_intent,
 )
@@ -5270,6 +5271,7 @@ async def voice_handler(ws: WebSocket):
         log.error(f"WebSocket error: {e}", exc_info=True)
     finally:
         task_manager.unregister_websocket(ws)
+        gev_release_host(ws)
         ambient.gate["connected"] = bool(task_manager._websockets)
         ambient.gate["sleeping"] = False
         ambient.gate["playing"] = False

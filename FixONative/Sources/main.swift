@@ -17,6 +17,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusBar()
         setupUnixSocketServer()
 
+        // Link to the daemon at launch and stay hidden until asked to open, so a
+        // spoken "god's eye view" lands in a native window instead of mounting a
+        // second globe inside the browser tab.
+        _ = GevViewport.shared
+
         NSLog("[FixO Native] Daemon & Menu Bar controller initialized.")
     }
 
@@ -38,6 +43,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let audioItem = NSMenuItem(title: "Toggle CoreAudio Capture", action: #selector(toggleAudio), keyEquivalent: "a")
         audioItem.target = self
         menu.addItem(audioItem)
+
+        let gevItem = NSMenuItem(title: "Open God's Eye View", action: #selector(toggleGev), keyEquivalent: "e")
+        gevItem.target = self
+        menu.addItem(gevItem)
 
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit FixO Native", action: #selector(quitApp), keyEquivalent: "q")
@@ -71,6 +80,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             audioEngine.stopCapture()
             NSLog("[FixO Native] Audio capture stopped.")
+        }
+    }
+
+    @objc private func toggleGev() {
+        let viewport = GevViewport.shared
+        if viewport.isVisible {
+            viewport.retire()
+        } else {
+            viewport.present()
         }
     }
 

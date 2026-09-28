@@ -38,8 +38,11 @@ class Host:
         self.received = []
         self.task = None
 
-    def start(self):
+    async def start(self):
         self.task = asyncio.create_task(self._loop())
+        # A viewport announces itself, and the bridge then routes commands to it
+        # instead of to whichever session happens to be speaking.
+        await self.ws.send(json.dumps({"type": "gev_ready"}))
 
     async def _loop(self):
         async for raw in self.ws:
@@ -128,7 +131,7 @@ async def main():
     checks = []
     async with websockets.connect(WS_URL, max_size=None) as ws:
         host = Host(ws)
-        host.start()
+        await host.start()
         await asyncio.sleep(0.4)
 
         async def invoke(action, args):

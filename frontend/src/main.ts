@@ -403,9 +403,16 @@ socket.onMessage((msg) => {
         });
       });
   } else if (type === "gev_viewport") {
-    // Viewport presentation is host chrome, not a geospatial command.
+    // Viewport presentation is host chrome, not a geospatial command. A native
+    // FixO window can claim the display, and then this tab must not mount a
+    // second globe — two hosts would both answer every command.
     const mode = (msg.mode as "core" | "globe" | "pip") || "globe";
-    gevConnector.setViewportMode(mode);
+    if (msg.host === "native") {
+      gevConnector.setViewportMode("core");
+      socket.send({ type: "gev_host_release" });
+    } else {
+      gevConnector.setViewportMode(mode);
+    }
     if (mode !== "core") socket.send({ type: "gev_suggest" });
   } else if (type === "gev_suggestions") {
     showGevSuggestions((msg.suggestions as GevSuggestion[]) || []);

@@ -100,6 +100,10 @@ _BARE_CLASS_NOUNS = {
 # select_nearest_aircraft only accepts the two aircraft layers.
 _NEAREST_KINDS = {k for k, v in _TRACK_KIND_TO_LAYER.items() if v in ("flights", "military")}
 
+# Trailing "on the globe" style tags: they locate the request, they are not part
+# of the thing being searched for.
+_GEO_TAIL = r"\s+(?:on|over|in|from|around)\s+(?:the\s+)?(?:globe|map|earth|world|planetary view)\s*$"
+
 
 @dataclass
 class Contract:
@@ -625,6 +629,83 @@ def resolve_result(msg: dict) -> bool:
     return True
 
 
+# ── Viewport hosts ───────────────────────────────────────────────────────────
+
+
+class _Hosts:
+    """
+    Connections that are showing, or willing to show, a geospatial viewport.
+
+    In the browser those roles share a socket: the tab that speaks also mounts
+    the iframe. A native window is a separate connection, and it cannot render a
+    globe it has not been asked to open yet — so it registers as a *listener*
+    first, is invited by a `gev_viewport` frame, and only then claims the host
+    role with `gev_ready`. Commands go to hosts; presentation goes to both.
+    """
+
+    def __init__(self) -> None:
+        self._order: list = []
+        self._listeners: list = []
+
+    def claim(self, ws) -> None:
+        self.listen(ws)
+        if ws in self._order:
+            self._order.remove(ws)
+        self._order.append(ws)
+
+    def release(self, ws) -> None:
+        """The globe is gone, but the window may be opened again."""
+        if ws in self._order:
+            self._order.remove(ws)
+
+    def listen(self, ws) -> None:
+        if ws not in self._listeners:
+            self._listeners.append(ws)
+
+    def unlisten(self, ws) -> None:
+        self.release(ws)
+        if ws in self._listeners:
+            self._listeners.remove(ws)
+
+    def active(self):
+        return self._order[-1] if self._order else None
+
+    def display_for(self, speaker) -> tuple:
+        """Who should show the globe, and who else needs to hear about it."""
+        host = self.active()
+        if host is not None:
+            display = host
+        else:
+            display = next((l for l in self._listeners if l is not speaker), None) or speaker
+        sinks = [display] + [s for s in (speaker, *self._order, *self._listeners) if s is not display]
+        return display, _dedupe(sinks)
+
+    def others(self, ws) -> list:
+        return [h for h in self._order if h is not ws]
+
+    def listeners(self) -> list:
+        return list(self._listeners)
+
+    def is_host(self, ws) -> bool:
+        return ws in self._order
+
+
+def _dedupe(items: list) -> list:
+    out: list = []
+    for item in items:
+        if not any(item is seen for seen in out):
+            out.append(item)
+    return out
+
+
+hosts = _Hosts()
+
+
+def release_host(ws) -> None:
+    """Call when a connection drops: it can neither show nor execute a globe."""
+    hosts.unlisten(ws)
+
+
 # ── Execution ────────────────────────────────────────────────────────────────
 
 
@@ -691,13 +772,16 @@ class GevBridge:
             log.warning("GEV command rejected before send: %s (%s)", action, reason)
             return False, None, reason
 
-        if ws is None:
+        # The speaking session is not necessarily the session showing the globe:
+        # a native window is its own connection.
+        target = hosts.active() or ws
+        if target is None:
             return False, None, "No geospatial viewport is attached, sir."
 
         try:
             loop = asyncio.get_running_loop()
             cid, fut = pending.create(loop)
-            await ws.send_json(
+            await target.send_json(
                 {"type": "gev_command", "id": cid, "action": action, "args": args}
             )
         except Exception as exc:
@@ -728,15 +812,30 @@ class GevBridge:
         if gev_action == "gev_view":
             # Host-side viewport change; nothing to validate against GEV.
             mode = args.get("mode", "globe")
-            try:
-                await ws.send_json({"type": "gev_viewport", "mode": mode})
-                return True, (
-                    "Returning to the core display, sir."
-                    if mode == "core"
-                    else f"Opening the geospatial engine, {mode} view."
-                )
-            except Exception:
+            # Every receiver is told whether it is the display: a browser tab
+            # that hears "native" leaves the globe to the FixO window instead of
+            # mounting a second one.
+            display, sinks = hosts.display_for(ws)
+            reached = False
+            for sink in sinks:
+                try:
+                    await sink.send_json(
+                        {
+                            "type": "gev_viewport",
+                            "mode": mode,
+                            "host": "self" if sink is display else "native",
+                        }
+                    )
+                    reached = True
+                except Exception:
+                    continue
+            if not reached:
                 return False, "I cannot reach the viewport, sir."
+            return True, (
+                "Returning to the core display, sir."
+                if mode == "core"
+                else f"Opening the geospatial engine, {mode} view."
+            )
 
         ok, result, error = await self.send(ws, gev_action, args)
         if not ok:
@@ -749,8 +848,13 @@ class GevBridge:
         label = ""
         if isinstance(result, dict):
             label = result.get("label") or result.get("style") or result.get("layerId") or ""
-        label = f" {label}" if label else ""
-        return True, f"{self.ack(gev_action, args)}{label}, sir.{detail}"
+        ack = self.ack(gev_action, args)
+        # The engine echoes what it changed. If the acknowledgement already says
+        # it, appending the echo reads like a stutter: "thermal optics engaged
+        # thermal, sir."
+        if label and str(label).lower() not in ack.lower():
+            ack = f"{ack} {label}"
+        return True, f"{ack}, sir.{detail}"
 
     @staticmethod
     def ack(gev_action: str, args: dict) -> str:
@@ -800,6 +904,33 @@ class GevBridge:
             gev_state.note_snapshot(result)
             return result
         return None
+
+    async def announce_entry(self, ws, speak=None, limit: int = 5) -> list[dict]:
+        """
+        The moment a viewport becomes real: read its state, push the executable
+        suggestions to every surface that can show them, and say one out loud.
+
+        Entering the globe should tell you what to do next rather than wait to be
+        asked. Called on `gev_ready`, which is the only point at which the host is
+        guaranteed to exist — a viewport that has not armed itself cannot answer a
+        state request, so this cannot run when the command is spoken.
+        """
+        state = await self.view_state(ws)
+        items = self.suggest(state, limit)
+        payload = {
+            "type": "gev_suggestions",
+            "suggestions": items,
+            "camera": (state or {}).get("camera"),
+            "tracked": (state or {}).get("tracked"),
+        }
+        for sink in _dedupe([ws, *hosts.listeners(), *hosts.others(ws)]):
+            try:
+                await sink.send_json(payload)
+            except Exception:
+                continue
+        if items and speak:
+            await speak(f"The globe is up, sir. Try “{items[0]['label']}.”")
+        return items
 
     def suggest(self, state: Optional[dict], limit: int = 5) -> list[dict]:
         """
@@ -991,25 +1122,17 @@ async def _speak(line: str, ws, speak) -> None:
         log.debug("GEV speech failed: %s", exc)
 
 
-async def _refresh_state(ws) -> None:
+async def _refresh_state(ws, speak=None) -> None:
     try:
-        await gev.view_state(ws)
+        await gev.announce_entry(ws, speak)
     except Exception as exc:
         log.debug("GEV state refresh skipped: %s", exc)
 
 
 async def _answer(kind: str, ws, msg: dict, speak) -> None:
     if kind == "gev_suggest":
-        state = await gev.view_state(ws)
         try:
-            await ws.send_json(
-                {
-                    "type": "gev_suggestions",
-                    "suggestions": gev.suggest(state),
-                    "camera": (state or {}).get("camera"),
-                    "tracked": (state or {}).get("tracked"),
-                }
-            )
+            await gev.announce_entry(ws, speak=None)
         except Exception as exc:
             log.debug("GEV suggestions not delivered: %s", exc)
         return
@@ -1032,11 +1155,21 @@ async def handle_inbound(ws, msg: dict, *, speak=None) -> bool:
     """
     kind = msg.get("type")
     if kind in ("gev_telemetry", "gev_tracked_change"):
+        # Anything streaming camera state is a viewport, ready or not.
+        hosts.claim(ws)
         gev_state.note_telemetry(msg)
         return True
     if kind == "gev_ready":
-        # A freshly attached viewport should refresh what we think it shows.
-        asyncio.create_task(_refresh_state(ws))
+        hosts.claim(ws)
+        # A freshly attached viewport should say what it shows, and what to do next.
+        asyncio.create_task(_refresh_state(ws, speak))
+        return True
+    if kind == "gev_host_listen":
+        # A native window that is open-able but not yet showing a globe.
+        hosts.listen(ws)
+        return True
+    if kind == "gev_host_release":
+        hosts.release(ws)
         return True
     if kind == "gev_result":
         if resolve_result(msg):
@@ -1337,8 +1470,9 @@ def fast_intent(text: str, c: Contract = contract) -> Optional[dict]:
     hinted = (
         any(h in t for h in _GLOBE_HINTS)
         or any(k in t for k in layers)
-        # Word-boundary, because "iss" is a substring of "mission" and "missing".
-        or bool(_re.search(r"\b(iss|space station)\b", t))
+        # Word-boundary, because "iss" hides inside "mission" and "core" inside
+        # "explore" — neither should summon the globe on its own.
+        or bool(_re.search(r"\b(iss|space station|back to core|core view|arc reactor)\b", t))
     )
     viewport_open = gev_state.snapshot() is not None
 
@@ -1350,10 +1484,14 @@ def fast_intent(text: str, c: Contract = contract) -> Optional[dict]:
 
     # Viewport presentation — FixO chrome rather than a GEV command, but it is
     # decided here so that "open god's eye view" is not read as opening an
-    # application of that name.
-    if _re.search(r"\b(?:open|show|enter|switch to|take me to)\b[^?]*\b(globe|gods eye|god's eye|planetary|tactical display|orbital view)\b", t):
+    # application of that name. The globe noun must be the verb's own object:
+    # "switch to thermal on the globe" is an optics change with a location tag.
+    _filler = r"(?:the\s+|my\s+|to\s+|me\s+|some\s+)*"
+    if _re.search(rf"\b(?:open|show|enter|switch to|go to|take me to)\s+{_filler}"
+                  r"(?:globe|gods eye|god's eye|planetary view|tactical display|orbital view)\b", t):
         return {"action": "gev_view", "target": "globe"}
-    if _re.search(r"\b(?:close|hide|exit|leave)\b[^?]*\b(globe|gods eye|god's eye|planetary|orbital view)\b", t) or \
+    if _re.search(rf"\b(?:close|hide|exit|leave)\s+{_filler}"
+                  r"(?:globe|gods eye|god's eye|planetary view|orbital view)\b", t) or \
             _re.search(r"\b(back to core|core view|arc reactor)\b", t):
         return {"action": "gev_view", "target": "core"}
 
@@ -1433,16 +1571,18 @@ def fast_intent(text: str, c: Contract = contract) -> Optional[dict]:
     # class noun ("track that flight") becomes nearest-aircraft, because
     # track_entity needs something to search for and 'flight' is not it.
     m = _re.search(r"\b(?:track|follow|lock onto|lock on to|lock on|target)\s+(.+)$", t)
-    if m and len(m.group(1).split()) <= 3:
+    if m:
         rest = _re.sub(r"^(?:that|the|this|a|an)\s+", "", m.group(1).strip())
+        # "…on the globe" says where, not what to search for.
+        rest = _re.sub(_GEO_TAIL, "", rest).strip()
         kind = next((k for k in _TRACK_KIND_TO_LAYER if _re.search(rf"\b{k}\b", rest)), None)
         query = _re.sub(r"\s+", " ", _re.sub(rf"\b{kind}\b", " ", rest)).strip() if kind else rest
         if not query or query in _BARE_CLASS_NOUNS:
             # "track the iss" — the noun is the class *and* the name; keep it.
             query = "" if rest in _BARE_CLASS_NOUNS else rest
-        if query:
+        if query and len(query.split()) <= 3:
             return {"action": "gev_track", "target": f"{query} ||| {kind}" if kind else query}
-        if kind in _NEAREST_KINDS:
+        if not query and kind in _NEAREST_KINDS:
             return {"action": "select_nearest_aircraft", "target": f"layerId={_TRACK_KIND_TO_LAYER[kind]}"}
 
     # Marks.

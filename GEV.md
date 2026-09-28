@@ -22,6 +22,7 @@ scripts/gev-bootstrap.sh        clone @ SHA + apply patch + npm ci + regenerate 
 scripts/extract_gev_contract.mjs    reads GEV's real schema -> config/gev_contract.json
 config/gev_contract.json        generated: 28 actions, args, enums, bounds. DO NOT HAND-EDIT
 gev_bridge.py                   FixO's side: build, validate, send, await, suggest
+FixONative/Sources/GevViewport.swift   native WKWebView host: window, bridge shim, WS link
 GEV.md                          this file
 ```
 
@@ -87,6 +88,42 @@ why the browser iframe and the native `WKWebView` both work without GEV changing
 Server side, `gev_bridge.py` sends `{"type":"gev_command","id":...}` over `/ws/voice`
 and parks an `asyncio.Future` keyed by that id; the host resolves it by sending
 `{"type":"gev_result","id":...,"ok":...}` back. `pending.resolve` matches them up.
+
+---
+
+## Two ways to show the globe
+
+**In the browser tab.** `frontend/src/gevConnector.ts` mounts the `:4173` iframe.
+The tab that speaks is the tab that displays, so one socket plays both roles.
+
+**In a native window.** `FixONative/Sources/GevViewport.swift` puts the same page
+in a `WKWebView`. Cesium renders there unmodified — WebGL2 is present, the render
+loop runs, and the photoreal city tiles load. GEV needs no second patch: its
+bridge posts to `window.parent`, and in a web view `window.parent` *is*
+`window`, so one `WKUserScript` at document start wraps `window.postMessage` —
+outward frames go to Swift, inward frames fall through to the real function and
+GEV's own listener fires as it always did. The `gev_response` → `gev_result`
+translation lives in Swift, and a window nobody is looking at gets
+`gev_pause`, so an idle globe is not burning GPU.
+
+Those are two sockets, and the command spoken on one must reach the globe on the
+other. `_Hosts` in `gev_bridge.py` therefore separates three roles:
+
+| frame | meaning |
+|---|---|
+| `gev_host_listen` | "I can open a globe if asked" — a native app at launch |
+| `gev_viewport` + `host: self\|native` | presentation order; only the named receiver displays, so the tab unmounts rather than doubling up |
+| `gev_ready`, `gev_telemetry` | claims the **host** role; commands route to the most recent claimant, falling back to the speaker |
+| `gev_host_release` | window closed or retired — the globe is handed back, the invitation stands |
+
+A hidden window is never a host: it is invited, presents itself, and only then
+announces `gev_ready`. With the native app not running at all, the browser mounts
+exactly as before.
+
+`URLSessionWebSocketTask` delivers on a background queue and WebKit treats a call
+to `evaluateJavaScript` from anywhere but the main thread as a fatal programming
+error — it SIGKILLs the process. Everything inbound crosses to `DispatchQueue.main`
+first.
 
 ---
 

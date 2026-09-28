@@ -34,6 +34,9 @@ from gev_bridge import (
     handle_inbound as gev_inbound,
     run_tags as gev_run_tags,
     strip_tags as gev_strip_tags,
+    release_host as gev_release_host,
+    fast_intent as gev_fast_intent,
+    gev as GEV_BRIDGE,
     full_prompt_block as gev_prompt_block,
     state_context as gev_state_context,
 )
@@ -275,6 +278,19 @@ async def voice_endpoint(ws: WebSocket):
                     if not user_text.strip():
                         continue
 
+                    # Tier 0: an obvious globe command answers from the contract
+                    # without a model round trip, so the globe feels instant.
+                    gev_hit = gev_fast_intent(user_text)
+                    if gev_hit:
+                        _gev_ok, line = await GEV_BRIDGE.dispatch(
+                            ws, gev_hit["action"], gev_hit.get("target", "")
+                        )
+                        if not _gev_ok:
+                            log.warning("GEV command rejected: %s", line)
+                        await _speak(line)
+                        await ws.send_json({"type": "status", "state": "idle"})
+                        continue
+
                     # Activate screen glow telemetry during processing
                     await ipc_server.set_screen_glow(True)
                     await ws.send_json({"type": "status", "state": "thinking"})
@@ -330,4 +346,5 @@ async def voice_endpoint(ws: WebSocket):
     except Exception as e:
         log.warning(f"WebSocket session error: {e}")
     finally:
+        gev_release_host(ws)
         await ipc_server.set_screen_glow(False)
