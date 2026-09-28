@@ -332,7 +332,14 @@ the engine's reason, never as "online, sir."
 node scripts/extract_gev_contract.mjs --check   # CI drift gate
 .venv/bin/pytest tests/test_gev_bridge.py
 .venv/bin/python scripts/gev_e2e_probe.py       # needs FixO on :8340
+.venv/bin/python scripts/fixo_ear_probe.py      # speaks into the ear, listens for the answer
 ```
+
+`fixo_ear_probe.py` is the only check that covers the whole voice loop: it
+synthesizes a command, streams it in as microphone PCM, and requires a spoken
+answer back. No human, no cloud — the phrases are Tier-0, so a reply proves the
+ear, the intent matcher and the viewport all fired. Point it at anything:
+`scripts/fixo_ear_probe.py "zoom in"`.
 
 The drift gate fails when `config/gev_contract.json` no longer matches GEV source —
 i.e. someone upgraded GEV and forgot to re-baseline.
