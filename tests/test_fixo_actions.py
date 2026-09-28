@@ -103,7 +103,7 @@ def test_an_unwired_action_refuses_instead_of_performing():
     The old chain had a branch for everything; the daemon has one for some. The
     dangerous version of "not implemented" is a confident "Right away, sir."
     """
-    result = act("weather", "tomorrow")
+    result = act("research", "quantum computing")
     assert "not wired" in result.text.lower()
     assert result.deferred is None
 
@@ -131,8 +131,9 @@ def test_the_catalogue_only_offers_what_works():
     """
     catalogue = fixo_actions.capability_catalogue().upper()
     assert "[ACTION:CHECK_CALENDAR]" in catalogue
-    assert "[ACTION:WEATHER]" not in catalogue
-    assert "[ACTION:BROWSE]" not in catalogue
+    assert "[ACTION:WEATHER]" in catalogue        # ported, so advertised
+    assert "[ACTION:RESEARCH]" not in catalogue   # still not wired
+    assert "[ACTION:FIRECRAWL]" not in catalogue
 
 
 # ── what does work ───────────────────────────────────────────────────────────

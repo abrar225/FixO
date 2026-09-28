@@ -192,6 +192,36 @@ async def _flights(action: dict, ctx: Context) -> ActionResult:
     )
 
 
+async def _weather(action: dict, ctx: Context) -> ActionResult:
+    from weather import fetch_live_weather
+
+    return _say(await fetch_live_weather(_target(action) or ctx.user_text))
+
+
+async def _browse(action: dict, ctx: Context) -> ActionResult:
+    from actions import execute_action
+
+    res = await execute_action({"action": "browse", "target": _target(action)})
+    return ActionResult(text=res.get("confirmation", "Opening that in the browser, sir."))
+
+
+async def _whatsapp(action: dict, ctx: Context) -> ActionResult:
+    from actions import open_whatsapp
+
+    parts = _split(_target(action))
+    res = await open_whatsapp(parts[0] if parts else "", parts[1] if len(parts) > 1 else "")
+    return ActionResult(text=res.get("confirmation", "Opening WhatsApp, sir."))
+
+
+def _check_dispatch(action: dict, ctx: Context) -> ActionResult:
+    from dispatch_registry import DispatchRegistry
+
+    recent = DispatchRegistry().get_most_recent()
+    if not recent:
+        return _say("No recent builds on record, sir.")
+    return _say(f"Last dispatch was {recent['project_name']}, status {recent['status']}, sir.")
+
+
 # ── lookups: answer now, report when the slow part is done ───────────────────
 
 
@@ -285,13 +315,15 @@ HANDLERS: dict[str, Callable[[dict, Context], object]] = {
     "create_note": _create_note,
     "add_note": _create_note,
     "describe_screen": _describe_screen,
+    "weather": _weather,
+    "browse": _browse,
+    "whatsapp": _whatsapp,
+    "check_dispatch": _check_dispatch,
 }
 
 # Still living in server.py. Listed rather than hidden, so the refusal is
 # specific and nobody has to guess whether FixO is ignoring them.
 UNWIRED: dict[str, str] = {
-    "weather": "the forecaster still lives in the old backend",
-    "browse": "browser automation is not attached to this session",
     "research": "the research loop is not attached to this session",
     "firecrawl": "the crawl service is not attached to this session",
     "build": "work mode is not attached to this session",
@@ -380,6 +412,8 @@ def capability_catalogue() -> str:
         "  [ACTION:SPOTIFY] play|pause|next|previous ||| song",
         "  [ACTION:OPEN_TERMINAL] [command]  |  [ACTION:OPEN_FOLDER] path  |  [ACTION:MAPS] where",
         "  [ACTION:FLIGHTS] destination",
+        "  [ACTION:BROWSE] url or query  |  [ACTION:WHATSAPP] contact ||| message",
+        "  [ACTION:WEATHER] [question]  |  [ACTION:CHECK_DISPATCH] last build status",
         "  [ACTION:CHECK_CALENDAR] — today's schedule",
         "  [ACTION:CHECK_MAIL] — unread summary (mail is read-only, always)",
         "  [ACTION:READ_NOTE] [title]  |  [ACTION:CREATE_NOTE] title ||| body",

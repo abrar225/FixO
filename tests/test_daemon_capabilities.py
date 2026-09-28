@@ -94,7 +94,7 @@ def test_the_model_is_told_only_what_the_daemon_can_do(monkeypatch, daemon):
     brain, _ = speak(client, monkeypatch, "Understood.", "what can you do")
     system = brain.prompts[0][0]["content"]
     assert "[ACTION:CHECK_CALENDAR]" in system      # a real capability, offered
-    assert "[ACTION:WEATHER]" not in system         # not wired, so not advertised
+    assert "[ACTION:RESEARCH]" not in system        # not wired, so not advertised
     assert "GEOSPATIAL ENGINE" in system            # the globe is still in there
 
 def test_tags_never_reach_the_users_eyes_or_ears(monkeypatch, daemon):
@@ -107,5 +107,5 @@ def test_tags_never_reach_the_users_eyes_or_ears(monkeypatch, daemon):
 
 def test_a_capability_that_is_not_wired_says_so_out_loud(monkeypatch, daemon):
     client = TestClient(m.app)
-    _, got = speak(client, monkeypatch, "One moment. [ACTION:WEATHER] tomorrow", "weather tomorrow")
+    _, got = speak(client, monkeypatch, "One moment. [ACTION:RESEARCH] quantum", "research quantum")
     assert any("not wired" in t.lower() for t in got), got

@@ -59,6 +59,13 @@ from memory import (
     get_goal_progress,
 )
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
+from weather import (
+    WMO_WEATHER_CODES,
+    current_geo,
+    fetch_live_weather,
+    fetch_user_geolocation,
+    fetch_weather,
+)
 from gev_bridge import (
     build as gev_build,
     handle_inbound as gev_inbound,
@@ -699,105 +706,6 @@ KNOWN PROJECTS:
 # Alias for backward compatibility
 FixO_SYSTEM_PROMPT = FIXO_SYSTEM_PROMPT
 
-
-# ---------------------------------------------------------------------------
-# Dynamic Geolocation & Live Weather (Open-Meteo + IP Geolocation)
-# ---------------------------------------------------------------------------
-
-_cached_geo: dict = {"city": "Ahmedabad", "country": "India", "lat": 23.0225, "lon": 72.5714}
-_geo_fetched: bool = False
-_cached_weather: Optional[str] = None
-_last_weather_fetch: float = 0.0
-
-WMO_WEATHER_CODES = {
-    0: "Clear sky",
-    1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
-    45: "Foggy", 48: "Depositing rime fog",
-    51: "Light drizzle", 53: "Moderate drizzle", 55: "Dense drizzle",
-    61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain",
-    71: "Slight snow", 73: "Moderate snow", 75: "Heavy snow",
-    80: "Rain showers", 81: "Moderate rain showers", 82: "Violent rain showers",
-    95: "Thunderstorms", 96: "Thunderstorms with hail", 99: "Severe thunderstorms with heavy hail"
-}
-
-
-async def fetch_user_geolocation() -> dict:
-    """Fetch current user city and coordinates via IP."""
-    global _cached_geo, _geo_fetched
-    if _geo_fetched and _cached_geo:
-        return _cached_geo
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as http:
-            resp = await http.get("http://ip-api.com/json/")
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("status") == "success":
-                    _cached_geo = {
-                        "city": data.get("city", "Ahmedabad"),
-                        "country": data.get("country", "India"),
-                        "lat": data.get("lat", 23.0225),
-                        "lon": data.get("lon", 72.5714),
-                    }
-                    _geo_fetched = True
-                    return _cached_geo
-    except Exception as e:
-        log.debug(f"Geolocation lookup error: {e}")
-    _geo_fetched = True
-    return _cached_geo
-
-
-async def fetch_live_weather(query: str = "") -> str:
-    """Fetch live weather details, rain status, and umbrella recommendations."""
-    global _cached_weather, _last_weather_fetch
-    geo = await fetch_user_geolocation()
-    city = geo.get("city", "Ahmedabad")
-    lat, lon = geo.get("lat", 23.0225), geo.get("lon", 72.5714)
-
-    try:
-        url = (
-            f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,wind_speed_10m"
-            "&hourly=precipitation_probability&temperature_unit=celsius&forecast_days=1"
-        )
-        async with httpx.AsyncClient(timeout=5.0) as http:
-            resp = await http.get(url)
-            if resp.status_code == 200:
-                data = resp.json()
-                curr = data.get("current", {})
-                hourly = data.get("hourly", {})
-                temp_c = round(curr.get("temperature_2m", 28))
-                feels_like_c = round(curr.get("apparent_temperature", temp_c))
-                code = curr.get("weather_code", 0)
-                condition = WMO_WEATHER_CODES.get(code, "Pleasant")
-                rain_now = curr.get("rain", 0) > 0 or curr.get("precipitation", 0) > 0
-                prob_list = hourly.get("precipitation_probability", [0])
-                max_rain_prob = max(prob_list[:12]) if prob_list else 0
-
-                is_umbrella_query = any(w in query.lower() for w in ["umbrella", "rain", "raining", "sunny", "exact"])
-                
-                if rain_now:
-                    rain_desc = "It is currently raining."
-                    umbrella_advice = "I strongly advise carrying an umbrella, sir."
-                elif max_rain_prob > 40:
-                    rain_desc = f"There is a {max_rain_prob}% chance of rain later today."
-                    umbrella_advice = "I recommend carrying an umbrella just in case, sir."
-                else:
-                    rain_desc = f"Skies are {condition.lower()} with no rain expected."
-                    umbrella_advice = "No umbrella is needed, sir."
-
-                if is_umbrella_query:
-                    return f"The current temperature in {city} is {temp_c}°C with {condition.lower()}. {rain_desc} {umbrella_advice}"
-                else:
-                    return f"The weather in {city} is currently {temp_c}°C with {condition.lower()}. Feels like {feels_like_c}°C. {umbrella_advice}"
-    except Exception as e:
-        log.warning(f"Live weather fetch failed: {e}")
-
-    return f"The weather in {city} is currently pleasant and approximately 29°C, sir."
-
-
-async def fetch_weather() -> str:
-    """Fetch cached short weather summary for system prompt."""
-    return await fetch_live_weather()
 
 
 # ---------------------------------------------------------------------------
@@ -2218,9 +2126,9 @@ return windowList
             # Weather — refresh every loop using user geolocation
             try:
                 import urllib.request, json as _json
-                lat = _cached_geo.get("lat", 23.0225)
-                lon = _cached_geo.get("lon", 72.5714)
-                city = _cached_geo.get("city", "Ahmedabad")
+                lat = current_geo().get("lat", 23.0225)
+                lon = current_geo().get("lon", 72.5714)
+                city = current_geo().get("city", "Ahmedabad")
                 url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&temperature_unit=celsius"
                 with urllib.request.urlopen(url, timeout=3) as resp:
                     d = _json.loads(resp.read()).get("current", {})
