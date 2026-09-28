@@ -1509,12 +1509,15 @@ def fast_intent(text: str, c: Contract = contract) -> Optional[dict]:
     # decided here so that "open god's eye view" is not read as opening an
     # application of that name. The globe noun must be the verb's own object:
     # "switch to thermal on the globe" is an optics change with a location tag.
+    #
+    # The nouns take an optional tail because speech recognition runs over them:
+    # the ear really did return "show the globeing", and a strict word boundary
+    # threw away a correct command.
     _filler = r"(?:the\s+|my\s+|to\s+|me\s+|some\s+)*"
-    if _re.search(rf"\b(?:open|show|enter|switch to|go to|take me to)\s+{_filler}"
-                  r"(?:globe|gods eye|god's eye|planetary view|tactical display|orbital view)\b", t):
+    _nouns = r"(?:globe\w*|gods\s*eye|god's\s*eye|planetary\s*view?|tactical\s*display|orbital\s*view)"
+    if _re.search(rf"\b(?:open|show|enter|switch to|go to|take me to)\s+{_filler}{_nouns}\b", t):
         return {"action": "gev_view", "target": "globe"}
-    if _re.search(rf"\b(?:close|hide|exit|leave)\s+{_filler}"
-                  r"(?:globe|gods eye|god's eye|planetary view|orbital view)\b", t) or \
+    if _re.search(rf"\b(?:close|hide|exit|leave)\s+{_filler}{_nouns}\b", t) or \
             _re.search(r"\b(back to core|core view|arc reactor)\b", t):
         return {"action": "gev_view", "target": "core"}
 

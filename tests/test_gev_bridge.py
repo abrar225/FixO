@@ -1110,3 +1110,21 @@ def test_a_streaming_viewport_claims_itself_without_being_told_to():
     }))
     assert hosts.active() is ws
     gev_state.__init__()
+
+
+@pytest.mark.parametrize(
+    "heard,target",
+    [
+        # Straight from a real transcript: the ear returned "Show the globeing"
+        # for a clean synthesized "show the globe". Speech recognition runs words
+        # together, and a strict word boundary throws away a correct command.
+        ("show the globeing", "globe"),
+        ("open the globe", "globe"),
+        ("show me the globes", "globe"),
+        ("close the globe", "core"),
+        ("hide the globes", "core"),
+    ],
+)
+def test_the_ear_mangles_words_and_the_globe_still_listens(heard, target):
+    hit = fast_intent(heard)
+    assert hit == {"action": "gev_view", "target": target}, heard
