@@ -65,7 +65,10 @@ from gev_bridge import (
     validate as gev_validate,
     gev as GEV_BRIDGE,
     resolve_result as gev_resolve,
-    legacy_prompt_block as gev_prompt_block,
+    full_prompt_block as gev_prompt_block,
+    state_context as gev_state_context,
+    is_gev_action as gev_owns,
+    fast_intent as gev_fast_intent,
 )
 from dispatch_registry import DispatchRegistry
 from planner import TaskPlanner, detect_planning_mode, BYPASS_PHRASES
@@ -1784,6 +1787,14 @@ Instructions:
             project_dir=PROJECT_DIR,
             gev_catalogue=gev_prompt_block(),
         )
+
+        # What the globe currently shows, from the telemetry cache. Free: no
+        # round trip, so voice latency is untouched, and it is what lets
+        # "what's that?" or "zoom in on it" resolve against the actual screen.
+        gev_ctx = gev_state_context()
+        if gev_ctx:
+            system += f"\n\n{gev_ctx}"
+
         if lookup_status:
             system += f"\n\nACTIVE LOOKUPS:\n{lookup_status}\nIf asked about progress, report this status."
 
@@ -1933,6 +1944,14 @@ Instructions:
             project_dir=PROJECT_DIR,
             gev_catalogue=gev_prompt_block(),
         )
+
+        # What the globe currently shows, from the telemetry cache. Free: no
+        # round trip, so voice latency is untouched, and it is what lets
+        # "what's that?" or "zoom in on it" resolve against the actual screen.
+        gev_ctx = gev_state_context()
+        if gev_ctx:
+            system += f"\n\n{gev_ctx}"
+
         if lookup_status:
             system += f"\n\nACTIVE LOOKUPS:\n{lookup_status}\nIf asked about progress, report this status."
 
@@ -2895,6 +2914,15 @@ def detect_action_fast(text: str) -> dict | None:
     if any(p in t for p in tab_inspection_phrases):
         return {"action": "inspect_tab"}
 
+    # --- 3.5 God's Eye View Tier 0 ---
+    # Ahead of flights, maps and close/quit on purpose: fast_intent returns None
+    # unless the sentence names a globe concept or a viewport is already open, so
+    # "book a flight to Dubai" still books while "close the satellites" hides a
+    # layer instead of quitting an app called Satellites.
+    gev_hit = gev_fast_intent(t)
+    if gev_hit:
+        return gev_hit
+
     # --- 4. Flights & Airline Ticket Search ---
     flight_phrases = ["flight", "flights", "book a ticket", "book ticket", "airline ticket", "available tickets", "tickets to", "flight nearby me", "flights nearby"]
     if any(k in t for k in flight_phrases):
@@ -3129,6 +3157,10 @@ def detect_action_fast(text: str) -> dict | None:
                 return {"action": "open_app", "target": app_raw.title()}
 
     # --- 15. God's Eye View (Planetary Globe / Surveillance) Fast Commands ---
+    # Tier 0 ran at 3.5, above the flights/maps/close-quit rules it competes with;
+    # what is left here is viewport presentation, which is FixO chrome, not a GEV
+    # command.
+
     if any(p in t for p in [
         "open globe", "show globe", "switch to globe", "gods eye view", "god's eye view",
         "show me the globe", "show earth", "open 3d earth", "planetary view", "satellite view", "tactical globe"
@@ -4800,7 +4832,7 @@ async def voice_handler(ws: WebSocket):
                             from actions import open_local_folder
                             res = await open_local_folder(action.get("target", ""))
                             response_text = res.get("confirmation", "Opening folder in Finder, sir.")
-                        elif action["action"].startswith("gev_"):
+                        elif gev_owns(action["action"]):
                             # One path for every geospatial verb: build from the
                             # contract, validate before sending, await the engine's
                             # answer, and speak that instead of a promise.
@@ -4928,7 +4960,7 @@ async def voice_handler(ws: WebSocket):
                                         response_text = "Updating your calendar, sir."
                                     elif action_type == "browse":
                                         response_text = f"Opening that for you, sir."
-                                    elif action_type.startswith("gev_"):
+                                    elif gev_owns(action_type):
                                         # Validate against the contract BEFORE promising
                                         # anything. The old chain confirmed all six verbs
                                         # unconditionally, three of which GEV rejects.
@@ -5105,7 +5137,7 @@ async def voice_handler(ws: WebSocket):
                                             except Exception:
                                                 pass
                                     asyncio.create_task(_read_and_report(embedded_action["target"].strip(), ws))
-                                elif embedded_action["action"].startswith("gev_"):
+                                elif gev_owns(embedded_action["action"]):
                                     # The confirmation was already spoken with the model's
                                     # reply, so a failure has to be corrected out of turn
                                     # instead of left standing as a promise.

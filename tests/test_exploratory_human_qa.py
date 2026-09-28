@@ -285,21 +285,43 @@ class TestPhase8GodsEyeView:
     """Test GEV action classification and coordinate targeting."""
 
     def test_gev_fast_action_routing(self):
+        """Tier 0 must land on real God's Eye View commands, not legacy verb names."""
         from server import detect_action_fast
-        act_fly = detect_action_fast("take me to Tokyo")
-        print(f"\nGEV Fly action: {act_fly}")
-        assert act_fly and act_fly["action"] == "gev_fly"
-        assert act_fly["target"].lower() == "tokyo"
+        from gev_bridge import build
 
-        act_flir = detect_action_fast("switch to flir sensor")
-        print(f"GEV Sensor action: {act_flir}")
-        assert act_flir and act_flir["action"] == "gev_sensor"
-        assert act_flir["target"] == "flir"
+        def resolved(text):
+            act = detect_action_fast(text)
+            assert act, f"no fast route for {text!r}"
+            gev_action, args, _ = build(act["action"], act.get("target", ""))
+            return gev_action, args
 
-        act_close = detect_action_fast("close the gods eye")
-        print(f"GEV View action: {act_close}")
-        assert act_close and act_close["action"] == "gev_view"
-        assert act_close["target"] == "core"
+        assert resolved("take me to Tokyo") == ("fly_to_location", {"query": "tokyo"})
+        assert resolved("switch to flir sensor") == ("set_visual_style", {"style": "thermal"})
+        assert resolved("show the satellites")[1]["layerId"] == "satellites"
+
+        # gev_view is viewport presentation, not a GEV command, so it is the one
+        # shape the fast route passes through unresolved.
+        assert detect_action_fast("close the gods eye") == {"action": "gev_view", "target": "core"}
+
+    def test_gev_verbs_outrank_the_rules_they_share_words_with(self):
+        """
+        "flight" means the flights layer inside the globe and an airline ticket
+        outside it. Tier 0 settles that with a globe word or an open viewport, and
+        the answer has to survive the booking, close-app and open-app rules that
+        are all older than GEV.
+        """
+        from server import detect_action_fast
+
+        assert detect_action_fast("book a flight to Dubai")["action"] == "flights"
+        assert detect_action_fast("open chrome")["target"] == "Google Chrome"
+
+        assert detect_action_fast("open god's eye view") == {"action": "gev_view", "target": "globe"}
+        assert detect_action_fast("close the satellites")["action"] == "set_layer_visibility"
+        assert detect_action_fast("stop tracking")["action"] == "stop_tracking"
+        assert detect_action_fast("track that flight BAW123") == {
+            "action": "gev_track", "target": "baw123 ||| flight"
+        }
+        assert detect_action_fast("track that flight")["action"] == "select_nearest_aircraft"
 
 
 # ---------------------------------------------------------------------------

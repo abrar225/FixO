@@ -21,8 +21,14 @@ import pytest
 from gev_bridge import (
     Contract,
     GevBridge,
+    GevStateCache,
     build,
     contract,
+    extract_tags,
+    fast_intent,
+    gev_state,
+    is_gev_action,
+    parse_args,
     resolve_result,
     validate,
 )
@@ -295,7 +301,8 @@ def test_prompt_block_carries_real_enums_not_prose():
     block = GevBridge().prompt_block({"set_visual_style"})
     assert "[ACTION:SET_VISUAL_STYLE]" in block
     assert "thermal" in block and "noir" in block
-    assert "required: style" in block
+    # `*` marks a required argument, in the same syntax parse_args() accepts.
+    assert "style*={" in block
 
 
 def test_prompt_block_omits_unrequested_actions():
@@ -304,8 +311,414 @@ def test_prompt_block_omits_unrequested_actions():
     assert "TRACK_ENTITY" not in block
 
 
+def test_prompt_block_full_surface_is_every_contract_action():
+    block = GevBridge().prompt_block()
+    assert block.count("[ACTION:") == len(contract.names) == 28
+
+
+def test_prompt_block_shows_nested_args_as_json_and_bounds_as_ranges():
+    block = GevBridge().prompt_block({"annotate_map", "fly_to_location", "set_detection"})
+    assert "annotations*=<json>" in block
+    assert "rangeM=100..20000000" in block
+    assert "mode={sparse|balanced|dense}" in block
+
+
+def test_prompt_round_trips_through_the_parser_and_validator():
+    """
+    Everything advertised must be executable. Walks the generated catalogue,
+    builds a valid argument string for each action, and asserts it survives
+    parse_args() + validate() — the check that would have caught all three of
+    the original ghost verbs.
+    """
+    bridge = GevBridge()
+    for name, spec in contract.actions.items():
+        line = f"[ACTION:{name.upper()}] " + _example_args(spec)
+        tag = line.split("] ", 1)[1]
+        action, args, note = build(name, tag)
+        assert action == name, f"{name} re-mapped to {action}"
+        ok, reason = validate(action, args)
+        assert ok, f"{name} {args!r} rejected: {reason}"
+
+
+def _example_args(spec: dict) -> str:
+    """Render one contract-valid argument string per action, from its schema."""
+    if not spec.get("args"):
+        return ""
+    pieces = []
+    for key, arg in spec["args"].items():
+        if not arg.get("required"):
+            continue
+        enum = arg.get("enum")
+        if enum:
+            pieces.append(f"{key}={enum[0]}")
+        elif arg.get("type") in ("number", "integer"):
+            lo = arg.get("minimum")
+            pieces.append(f"{key}={lo if lo is not None else 1}")
+        elif arg.get("type") == "boolean":
+            pieces.append(f"{key}=true")
+        elif arg.get("type") == "object":
+            pieces.append(f"{key}={{}}")
+        elif arg.get("type") == "array":
+            pieces.append(f"{key}=[]")
+        else:
+            pieces.append(f"{key}=test")
+    if not pieces:
+        # No required args: exercise the optional ones that do have enums.
+        for key, arg in spec["args"].items():
+            if arg.get("enum"):
+                return f"{key}={arg['enum'][0]}"
+        return ""
+    return " ".join(pieces)
+
+
 def test_missing_contract_disables_rather_than_invents():
     dead = Contract(path=REPO / "config" / "does_not_exist.json")
     assert dead.ensure_loaded() is False
     assert GevBridge(dead).suggest(None) == []
     assert GevBridge(dead).prompt_block() == ""
+
+
+# ── Phase 2: argument parsing ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "action,target,expect",
+    [
+        ("set_layer_visibility", "layerId=flights enabled=true", {"layerId": "flights", "enabled": True}),
+        ("set_layer_visibility", "layerId=ships enabled=off", {"layerId": "ais-live-vessels", "enabled": False}),
+        ("set_visual_style", "style=flir", {"style": "thermal"}),
+        ("fly_to_location", "query=Dubai rangeM=5000", {"query": "Dubai", "rangeM": 5000}),
+        ("fly_to_location", "locationId=london viewMode=overview", {"locationId": "london", "viewMode": "overview"}),
+        ("next_iss_pass", "minElevationDeg=25", {"minElevationDeg": 25}),
+        ("track_entity", "ISS ||| satellites", {"query": "ISS", "layerId": "satellites"}),
+        ("track_entity", "Maersk ||| ships", {"query": "Maersk", "layerId": "ais-live-vessels"}),
+        ("set_map_stack", "photoreal", {"stack": "photoreal"}),
+        ("zoom_to_globe", "", {}),
+    ],
+)
+def test_argument_syntaxes_all_reach_a_valid_command(action, target, expect):
+    built, args, _note = build(action, target)
+    assert args == expect
+    ok, reason = validate(built, args)
+    assert ok, reason
+
+
+def test_quoted_values_survive_keyvalue_parsing():
+    args, _ = parse_args(contract, "control_radio", 'action=play stationQuery="BBC Radio 4"')
+    assert args["stationQuery"] == "BBC Radio 4"
+
+
+def test_nested_json_is_parsed_not_stringified():
+    args, _ = parse_args(
+        contract, "set_post_processing", 'bloom={"enabled":true,"intensityPct":80}'
+    )
+    assert args["bloom"] == {"enabled": True, "intensityPct": 80}
+
+
+def test_whole_target_may_be_json_for_complex_commands():
+    args, _ = parse_args(
+        contract, "analyst_query", '{"layers":["flights"],"filters":[{"field":"altitudeM","op":"gt","value":30000}]}'
+    )
+    assert args["filters"][0]["op"] == "gt"
+    ok, reason = validate("analyst_query", args)
+    assert ok, reason
+
+
+def test_malformed_nested_argument_is_refused_with_a_named_reason():
+    _built, args, _note = build("set_post_processing", "bloom=enabled")
+    ok, reason = validate("set_post_processing", args)
+    assert ok is False
+    assert "bloom must be valid JSON" in reason
+
+
+def test_broken_json_target_is_refused_instead_of_guessed():
+    args, note = parse_args(contract, "annotate_map", '{"annotations": [oops}')
+    assert args == {}
+    assert note and "invalid" in note
+
+
+def test_extra_positional_text_is_reported_not_silently_dropped():
+    # target fills the required arg, radiusKm the optional one, and the third
+    # token has nowhere to go, so it must be reported rather than swallowed.
+    args, note = parse_args(contract, "frame_overhead", "flights ||| 100 ||| extra")
+    assert args == {"target": "flights", "radiusKm": 100}
+    assert note and "ignored extra" in note
+
+
+def test_actions_without_required_args_reject_bare_text_with_instruction():
+    # set_detection has only optional args and no obvious primary, so bare text
+    # cannot be mapped honestly — it must ask for named arguments.
+    args, note = parse_args(contract, "set_detection", "everything")
+    assert args == {}
+    assert note and "needs named arguments" in note
+
+
+def test_wrong_json_types_are_refused_before_send():
+    """GEV type-checks and throws; FixO must not forward a malformed shape."""
+    for action, args, fragment in [
+        ("annotate_map", {"annotations": "pins please"}, "must be a JSON array"),
+        ("set_post_processing", {"bloom": "on"}, "must be a JSON object"),
+        ("set_layer_visibility", {"layerId": "flights", "enabled": "yes"}, "must be true or false"),
+        ("fly_to_location", {"query": "Dubai", "rangeM": True}, "must be a number"),
+    ]:
+        ok, reason = validate(action, args)
+        assert ok is False, f"{action} {args} should have been refused"
+        assert fragment in reason, f"{action}: {reason}"
+
+
+def test_normalize_leaves_a_correct_value_alone():
+    ok, _ = validate("set_layer_visibility", {"layerId": "flights", "enabled": True})
+    assert ok
+
+
+# ── Phase 2: dispatch accepts the engine's own names ─────────────────────────
+
+
+def test_dispatch_gate_accepts_contract_names_not_just_gev_prefix():
+    assert is_gev_action("track_entity") is True
+    assert is_gev_action("analyst_query") is True
+    assert is_gev_action("gev_fly") is True
+    assert is_gev_action("open_app") is False
+    assert is_gev_action("build") is False
+
+
+def test_tag_extraction_finds_contract_tags_and_ignores_other_verbs():
+    text = "A [ACTION:SET_VISUAL_STYLE] style=thermal [ACTION:GEV_FLY] Dubai [ACTION:BUILD] x"
+    assert extract_tags(text) == [
+        ("set_visual_style", "style=thermal"),
+        ("gev_fly", "Dubai"),
+    ]
+
+
+def test_every_action_in_the_catalogue_is_reachable_from_a_tag():
+    """
+    The catalogue the model reads and the gate that dispatches must agree, which
+    is exactly the check that would have caught all three original ghost verbs.
+    """
+    block = GevBridge().prompt_block()
+    for name in contract.names:
+        assert f"[ACTION:{name.upper()}]" in block, f"{name} advertised by no prompt"
+        assert is_gev_action(name), f"{name} in catalogue but not dispatchable"
+        built, _args, _note = build(name, "")
+        assert built == name, f"{name} re-mapped to {built}"
+
+
+# ── Phase 2: Tier-0 spoken globe commands ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "phrase,action,target_fragment",
+    [
+        ("show the flights", "set_layer_visibility", "layerId=flights enabled=true"),
+        ("hide ships", "set_layer_visibility", "layerId=ais-live-vessels enabled=false"),
+        ("switch to thermal", "set_visual_style", "style=thermal"),
+        ("use night vision on the globe", "set_visual_style", "style=surveillance"),
+        ("photoreal for the map", "set_map_stack", "stack=photoreal"),
+        ("enter the cockpit", "control_cockpit", "action=enter"),
+        ("exit cockpit view", "control_cockpit", "action=exit"),
+        ("orbit left over the city", "move_camera", "direction=left"),
+        ("reset the globe", "zoom_to_globe", ""),
+        ("stop tracking", "stop_tracking", ""),
+        ("where is the nearest aircraft", "select_nearest_aircraft", "layerId=flights"),
+        ("when is the next ISS pass", "next_iss_pass", ""),
+        ("open the data layers", "set_panel_open", "panelId=data-panel"),
+    ],
+)
+def test_tier0_resolves_obvious_globe_phrases(phrase, action, target_fragment):
+    hit = fast_intent(phrase)
+    assert hit is not None, phrase
+    assert hit["action"] == action
+    if target_fragment:
+        assert target_fragment in hit["target"]
+
+
+def test_tier0_output_always_validates():
+    """A fast path that produces a rejected command is worse than the LLM."""
+    phrases = [
+        "show the flights", "hide satellites", "switch to thermal", "enter the cockpit",
+        "orbit left", "reset the globe", "stop tracking", "clear the marks",
+        "nearest aircraft", "when is the next ISS pass", "open the data layers",
+        "play the tour", "photoreal map please",
+    ]
+    for phrase in phrases:
+        hit = fast_intent(phrase)
+        if not hit:
+            continue
+        built, args, _note = build(hit["action"], hit["target"])
+        ok, reason = validate(built, args)
+        assert ok, f"{phrase!r} -> {built} {args} rejected: {reason}"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "open spotify",
+        "open chrome",
+        "play my playlist",
+        "what is on my calendar",
+        "show my notes",
+        "remind me to call John",
+        "build the dashboard",
+        "research quantum computing",
+        "zoom in on the budget spreadsheet",
+    ],
+)
+def test_tier0_does_not_hijack_non_globe_speech(phrase):
+    """
+    With no globe word and no open viewport, nothing here may resolve. The one
+    real hazard in widening voice control is confidently doing map things to
+    sentences about other things.
+    """
+    assert fast_intent(phrase) is None
+
+
+def test_lock_on_phrases_become_a_searchable_track_entity():
+    """
+    A callsign is the query; the class noun only hints at the layer. "track that
+    flight" has no query at all, so it takes the nearest-aircraft route rather
+    than searching the flights layer for the word "flight".
+    """
+    cases = [
+        ("track that flight BAW123", "track_entity", {"query": "baw123", "layerId": "flights"}),
+        ("follow that aircraft UAL123", "track_entity", {"query": "ual123", "layerId": "flights"}),
+        ("lock onto the iss", "track_entity", {"query": "iss", "layerId": "satellites"}),
+        ("track everest given", "track_entity", {"query": "everest given"}),
+    ]
+    for phrase, action, args in cases:
+        hit = fast_intent(phrase)
+        assert hit is not None, phrase
+        got_action, got_args, _ = build(hit["action"], hit["target"])
+        assert got_action == action, f"{phrase} -> {got_action}"
+        assert got_args == args, f"{phrase} -> {got_args}"
+        ok, reason = validate(got_action, got_args)
+        assert ok, f"{phrase}: {reason}"
+
+    hit = fast_intent("track that flight")
+    assert hit["action"] == "select_nearest_aircraft"
+    assert build(hit["action"], hit["target"])[1] == {"layerId": "flights"}
+
+
+def test_tier0_allows_camera_verbs_once_the_viewport_is_open():
+    """
+    "zoom in" is ambiguous until there is a globe on screen. Once telemetry says
+    there is, the same phrase becomes a camera command — this is what makes the
+    globe feel contextual rather than keyword-driven.
+
+    These phrases are bare English — no globe word, no layer name — so the gate
+    alone decides them. An unambiguous globe sentence ("track that flight") may
+    resolve with the viewport shut, because dispatch answers that immediately with
+    "no geospatial viewport is open"; an ambiguous one may not, because it would
+    be doing map things to a sentence about something else.
+    """
+    always = {"when is the next ISS pass": "next_iss_pass",
+              "track that flight": "select_nearest_aircraft"}
+    only_open = {"zoom in": "adjust_camera_zoom", "clear the marks": "clear_annotations",
+                 "reset the view": "zoom_to_globe"}
+
+    assert gev_state.snapshot() is None, "cache must start empty for this test"
+    for phrase in only_open:
+        assert fast_intent(phrase) is None, phrase
+    for phrase, action in always.items():
+        assert (fast_intent(phrase) or {}).get("action") == action, phrase
+
+    gev_state.note_telemetry({"camera": {"lat": 1.0, "lon": 2.0, "altitude": 5000}})
+    try:
+        for phrase, action in only_open.items():
+            hit = fast_intent(phrase)
+            assert hit is not None, phrase
+            assert hit["action"] == action, phrase
+    finally:
+        gev_state.__init__()
+
+    for phrase in only_open:
+        assert fast_intent(phrase) is None, phrase
+    assert gev_state.snapshot() is None
+
+
+# ── Phase 2: live viewport state ─────────────────────────────────────────────
+
+
+def test_telemetry_normalizes_altitude_to_heightM():
+    """GEV streams `altitude`; the snapshot calls it `heightM`. One shape only."""
+    cache = GevStateCache()
+    cache.note_telemetry({"camera": {"lat": 25.2, "lon": 55.27, "altitude": 9_000_000}})
+    snap = cache.snapshot()
+    assert snap["camera"]["heightM"] == 9_000_000
+    assert snap["camera"]["latitude"] == 25.2
+
+
+def test_context_block_is_empty_until_a_viewport_exists():
+    cache = GevStateCache()
+    assert cache.context_block() == ""
+
+
+def test_context_block_describes_the_globe_for_the_prompt():
+    cache = GevStateCache()
+    cache.note_telemetry({"camera": {"lat": 25.2, "lon": 55.27, "altitude": 9_000_000}, "tracked": None})
+    cache.note_snapshot(
+        {
+            "style": "thermal",
+            "layers": [
+                {"id": "flights", "enabled": True, "count": 42},
+                {"id": "satellites", "enabled": False},
+            ],
+        }
+    )
+    block = cache.context_block()
+    assert "GEOSPATIAL VIEWPORT IS OPEN" in block
+    assert "25.20N" in block and "55.27E" in block
+    assert "style thermal" in block
+    assert "layers on: flights" in block
+
+
+def test_context_block_goes_quiet_when_the_state_is_old():
+    """A stale picture would make FixO describe a globe that has moved."""
+    cache = GevStateCache()
+    cache.note_telemetry({"camera": {"lat": 1, "lon": 2, "altitude": 5000}})
+    assert cache.context_block() != ""
+    cache._at -= cache.STALE_AFTER_S + 1
+    assert cache.context_block() == ""
+
+
+def test_successful_commands_update_what_fixo_thinks_is_on_screen():
+    cache = GevStateCache()
+    cache.note_telemetry({"camera": {"lat": 1, "lon": 2, "altitude": 5000}, "tracked": None})
+    cache.note_result("set_visual_style", {"ok": True, "style": "noir"})
+    cache.note_result("set_layer_visibility", {"ok": True, "layerId": "cctv", "enabled": True})
+    cache.note_result("track_entity", {"ok": True, "label": "BAW123", "layerId": "flights"})
+    assert cache._style == "noir"
+    assert "cctv" in cache.enabled_layers()
+    assert cache._tracked["name"] == "BAW123"
+
+    cache.note_result("stop_tracking", {"ok": True, "released": ["flights"]})
+    assert cache._tracked is None
+
+
+def test_failed_commands_do_not_dirty_the_cache():
+    cache = GevStateCache()
+    cache.note_result("set_visual_style", {"ok": False, "error": "nope"})
+    assert cache._style is None
+
+
+def test_inbound_telemetry_feeds_the_shared_cache():
+    """handle_inbound must absorb what the host streams, without any reply."""
+    from gev_bridge import handle_inbound
+
+    class SilentWS:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, payload):
+            self.sent.append(payload)
+
+    ws = SilentWS()
+    asyncio.run(
+        handle_inbound(
+            ws, {"type": "gev_telemetry", "camera": {"lat": 8.4, "lon": -99.1, "altitude": 1200}}
+        )
+    )
+    assert ws.sent == [], "telemetry is a notification, not a request"
+    assert gev_state.snapshot() is not None
+    assert gev_state.enabled_layers() == []
+    gev_state.__init__()
+    assert gev_state.snapshot() is None

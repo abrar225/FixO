@@ -79,6 +79,46 @@ async def settle(host, seconds=1.5):
     await asyncio.sleep(seconds)
 
 
+# The contract records an argument's type but not the shape inside a nested
+# object, so the few actions that genuinely need structured values carry an
+# explicit example. Everything else is generated from its schema.
+NESTED_EXAMPLES = {
+    "annotate_map": {
+        "annotations": [{"type": "pin", "target": "Eiffel Tower", "label": "FixO mark"}]
+    },
+    "analyst_query": {
+        "layers": ["flights"],
+        "scope": {"kind": "view"},
+        "filters": [{"field": "altitudeM", "op": "gt", "value": 9000}],
+    },
+    "set_post_processing": {"bloom": {"enabled": True, "intensityPct": 60}},
+}
+
+
+def example_args(spec: dict) -> dict:
+    """
+    Build one plausible argument set for an action straight from its schema, so
+    the parity sweep exercises every command without hand-writing 28 fixtures.
+    """
+    name = spec.get("name", "")
+    if name in NESTED_EXAMPLES:
+        return dict(NESTED_EXAMPLES[name])
+    out = {}
+    for key, arg in (spec.get("args") or {}).items():
+        enum = arg.get("enum")
+        if enum:
+            out[key] = enum[0]
+        elif arg.get("type") == "boolean":
+            out[key] = True
+        elif arg.get("type") in ("number", "integer"):
+            out[key] = arg.get("minimum") if arg.get("minimum") is not None else 1
+        elif arg.get("type") in ("object", "array"):
+            out[key] = [] if arg.get("type") == "array" else {}
+        elif arg.get("type") == "string":
+            out[key] = "test"
+    return out
+
+
 async def main():
     if not contract.ensure_loaded():
         print("FAIL  contract missing — run scripts/extract_gev_contract.mjs")
@@ -107,7 +147,7 @@ async def main():
         # 2. A verb GEV has never heard of must be refused before it is sent.
         await invoke("track_aircraft", {"query": "ISS"})
         ok = not host.commands()
-        spoken = host.of_type("audio") or host.of_type("text")
+        spoken = host.of_type("audio") + host.of_type("chat_event") + host.of_type("text")
         checks.append(ok)
         correction = (spoken[0].get("text") if spoken else "") or ""
         print(f"{'PASS' if ok else 'FAIL'}  ghost verb track_aircraft blocked before send")
@@ -146,6 +186,33 @@ async def main():
         ok = not host.commands()
         checks.append(ok)
         print(f"{'PASS' if ok else 'FAIL'}  stray gev_result ignored, no feedback loop")
+
+        # 7. Parity: every action in the contract must survive a tag, validation
+        # and the round trip. This is the Phase 2 acceptance criterion — FixO can
+        # reach the whole engine, not the six verbs it started with.
+        print("\n  capability parity across the contract:")
+        parity_failures = []
+        for name, spec in sorted(contract.actions.items()):
+            host.clear()
+            await ws.send(json.dumps({"type": "gev_invoke", "action": name, "args": example_args(spec)}))
+            await settle(host, 0.15)
+            cmds = host.commands()
+            if len(cmds) != 1 or cmds[0]["action"] != name:
+                parity_failures.append((name, cmds or host.of_type("chat_event")))
+        if parity_failures:
+            for name, what in parity_failures:
+                print(f"        FAIL  {name}: {what}")
+        checks.append(not parity_failures)
+        print(
+            f"{'PASS' if not parity_failures else 'FAIL'}  "
+            f"{len(contract.names) - len(parity_failures)}/{len(contract.names)} actions reached the viewport"
+        )
+
+        # 8. A malformed nested argument must be caught here, not by GEV.
+        await invoke("annotate_map", {"annotations": "pins please"})
+        ok = not host.commands()
+        checks.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'}  non-JSON nested argument rejected before send")
 
         host.stop()
 

@@ -88,6 +88,18 @@ _TRACK_KIND_TO_LAYER = {
     "fires": "local-firms",
 }
 
+# A class noun alone is not a search term: "track that flight" must become
+# select_nearest_aircraft, not track_entity(query="flight"). Names like "iss"
+# are deliberately absent — they are both a class and a query worth running.
+_BARE_CLASS_NOUNS = {
+    "flight", "flights", "plane", "planes", "aircraft", "air", "military",
+    "jet", "jet fighter", "satellite", "satellites", "ship", "ships", "vessel",
+    "vessels", "boat", "boats", "fire", "fires",
+}
+
+# select_nearest_aircraft only accepts the two aircraft layers.
+_NEAREST_KINDS = {k for k, v in _TRACK_KIND_TO_LAYER.items() if v in ("flights", "military")}
+
 
 @dataclass
 class Contract:
@@ -201,9 +213,25 @@ def validate(action: str, args: dict, c: Optional[Contract] = None) -> tuple[boo
         arg = spec["args"].get(key)
         if arg is None:
             continue
+        if val is _MALFORMED:
+            return False, (
+                f"{key} must be valid JSON — GEV expects a "
+                f"{arg.get('type', 'object')} there."
+            )
         enum = arg.get("enum")
         if enum is not None and val not in enum:
             return False, f"{key} must be one of: {_describe_enum(arg)}."
+        # GEV type-checks its own arguments and throws; catching a mismatch here
+        # turns that into something FixO can say.
+        declared_type = arg.get("type")
+        if declared_type == "array" and not isinstance(val, list):
+            return False, f"{key} must be a JSON array."
+        if declared_type == "object" and not isinstance(val, dict):
+            return False, f"{key} must be a JSON object."
+        if declared_type == "boolean" and not isinstance(val, bool):
+            return False, f"{key} must be true or false."
+        if declared_type in ("number", "integer") and isinstance(val, bool):
+            return False, f"{key} must be a number, not a boolean."
         if arg.get("type") in ("number", "integer") and isinstance(val, (int, float)):
             lo, hi = arg.get("minimum"), arg.get("maximum")
             if lo is not None and val < lo:
@@ -214,6 +242,217 @@ def validate(action: str, args: dict, c: Optional[Contract] = None) -> tuple[boo
             pass  # item shape is validated by GEV; the caps are generous.
 
     return True, "ok"
+
+
+# When a model emits bare positional text instead of key=value, these actions
+# take it as their main free-text argument. Schema order puts locationId before
+# query on fly_to_location, so positional text must not be mapped blindly.
+_PRIMARY_ARG = {
+    "fly_to_location": "query",
+    "track_entity": "query",
+    "select_nearest_aircraft": "locationQuery",
+    "control_radio": "stationQuery",
+    "control_cctv": "cameraQuery",
+    "get_entity_context": "layerId",
+    "annotate_map": None,
+    "set_map_stack": "stack",
+    "set_visual_style": "style",
+    "set_context_mode": "mode",
+    "control_scene": "sceneId",
+    "frame_overhead": "target",
+}
+
+# Marks a nested argument that arrived as text but is not valid JSON. Kept as a
+# distinct value so validation can name the offender instead of GEV failing
+# opaquely on a type mismatch two systems away.
+_MALFORMED = object()
+
+_BOOL_TRUE = ("true", "yes", "on", "enable", "enabled", "1", "show", "start")
+_BOOL_FALSE = ("false", "no", "off", "disable", "disabled", "0", "hide", "stop")
+
+
+def _coerce(spec: dict, value: str) -> Any:
+    """
+    Convert a spoken/tagged string into the JSON type the contract declares.
+
+    GEV validates types server-side and rejects mismatches, so "true" must not
+    reach it as a string.
+    """
+    kind = spec.get("type")
+    if kind == "boolean":
+        low = value.strip().lower()
+        if low in _BOOL_TRUE:
+            return True
+        if low in _BOOL_FALSE:
+            return False
+        return value.strip().lower() == "true"
+    if kind in ("number", "integer"):
+        try:
+            num = float(value)
+            if kind == "integer" or num.is_integer():
+                return int(num)
+            return num
+        except ValueError:
+            return value
+    if kind in ("object", "array"):
+        # Nested arguments only exist as JSON. Returning unparsed text here
+        # would sail past validation and be rejected server-side, where the
+        # reason is nobody's.
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return _MALFORMED
+    return value
+
+
+def _split_kv(target: str) -> Optional[dict]:
+    """
+    Split `key=value key="value with spaces"` into a dict.
+
+    Returns None when the text is not key=value shaped, so the caller can fall
+    back to positional or JSON parsing. Quote-aware because place names, the
+    most common argument of all, are full of spaces.
+    """
+    # A value is either quoted text or a nested JSON literal; both must be
+    # preserved intact, so this is a small scanner rather than a split().
+    tokens: list[str] = []
+    buf = ""
+    i = 0
+    n = len(target)
+    while i < n:
+        ch = target[i]
+        if ch in ("'", '"'):
+            close = i + 1
+            while close < n and target[close] != ch:
+                close += 1
+            buf += target[i + 1 : close]
+            i = close + 1
+            continue
+        if ch in ("{", "["):
+            pairs = {"{": "}", "[": "]"}
+            stack: list[str] = []
+            quote: Optional[str] = None
+            j = i
+            for j in range(i, n):
+                c = target[j]
+                if quote:
+                    if c == "\\":
+                        j += 1
+                    elif c == quote:
+                        quote = None
+                    continue
+                if c in ('"', "'", "`"):
+                    quote = c
+                elif c in pairs:
+                    stack.append(c)
+                elif c in pairs.values():
+                    if stack:
+                        stack.pop()
+                    if not stack:
+                        break
+            buf += target[i : j + 1]
+            i = j + 1
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            i += 1
+            continue
+        buf += ch
+        i += 1
+    if buf:
+        tokens.append(buf)
+
+    if not tokens or not all("=" in t for t in tokens):
+        return None
+    out = {}
+    for token in tokens:
+        key, _, val = token.partition("=")
+        key = key.strip()
+        if not key or not key.replace("_", "").isalnum():
+            return None
+        out[key] = val.strip()
+    return out or None
+
+
+def parse_args(c: Contract, action: str, target: str) -> tuple[dict, Optional[str]]:
+    """
+    Turn a tag's target text into contract arguments.
+
+    Accepts, in priority order: a JSON object (exact and complete, the only way
+    to express nested args like annotate_map's annotations), key=value pairs, or
+    bare positional text. Everything is coerced to the declared type; anything
+    that cannot be interpreted comes back with a note instead of a guess.
+    """
+    spec = c.actions.get(action)
+    if spec is None:
+        return {}, None
+    declared = spec.get("args", {})
+    target = (target or "").strip()
+    if not target:
+        return {}, None
+
+    # 1. JSON
+    if target.startswith("{"):
+        try:
+            raw = json.loads(target)
+        except json.JSONDecodeError as exc:
+            return {}, f"argument JSON was invalid ({exc.msg}); sending nothing"
+        if isinstance(raw, dict):
+            return {k: v for k, v in raw.items()}, None
+        return {}, "arguments must be an object"
+
+    # 2. key=value
+    kv = _split_kv(target)
+    if kv is not None:
+        args: dict[str, Any] = {}
+        dropped = []
+        for key, val in kv.items():
+            arg = declared.get(key)
+            if arg is None:
+                # Keep it so validate() can name the offender rather than
+                # silently hiding a model mistake we want visible.
+                args[key] = val
+                dropped.append(key)
+                continue
+            args[key] = _coerce(arg, val)
+        note = f"unexpected argument(s): {', '.join(dropped)}" if dropped else None
+        return args, note
+
+    # 3. positional
+    parts = [p.strip() for p in target.split("|||") if p.strip()]
+    if not parts:
+        return {}, None
+    required = list(spec.get("required", []))
+    args = {}
+    consumed = 0
+    if required:
+        for i, key in enumerate(required):
+            if i < len(parts):
+                args[key] = _coerce(declared[key], parts[i])
+        consumed = len(required)
+    else:
+        primary = _PRIMARY_ARG.get(action)
+        if primary and primary in declared:
+            args[primary] = _coerce(declared[primary], parts[0])
+            consumed = 1
+        else:
+            return {}, f"'{action}' needs named arguments (e.g. key=value), got bare text"
+
+    # Leftover positional text fills optional arguments in schema order rather
+    # than being discarded, so "ISS ||| satellites" reaches layerId as intended.
+    optional = [k for k in declared if k not in args and k not in required]
+    for key in optional:
+        if consumed >= len(parts):
+            break
+        args[key] = _coerce(declared[key], parts[consumed])
+        consumed += 1
+
+    extra = parts[consumed:]
+    if extra:
+        return args, f"ignored extra argument(s): {', '.join(extra)}"
+    return args, None
 
 
 # ── Voice verb → contract command ────────────────────────────────────────────
@@ -279,7 +518,64 @@ def build(
         # iframe owns it. The client handles this locally.
         return "gev_view", {"mode": target or "globe"}, None
 
+    # Anything else is taken as a contract action spelled in full, so the whole
+    # 28-command surface is reachable from a tag without another mapping layer.
+    name = action.lower()
+    if name in c.actions:
+        args, note = parse_args(c, name, target)
+        args, renote = _normalize_args(c, name, args)
+        note = " ".join(x for x in (note, renote) if x) or None
+        return name, args, note
+
     return action, {"query": target}, None
+
+
+def _normalize_args(c: Contract, action: str, args: dict) -> tuple[dict, Optional[str]]:
+    """
+    Accept the words a person would actually say for enum-typed arguments.
+
+    'ships' -> ais-live-vessels and 'flir' -> thermal are resolved from the
+    contract's own alias table, so this stays correct when upstream adds one.
+    """
+    spec = c.actions.get(action)
+    if not spec:
+        return args, None
+    declared = spec.get("args", {})
+    note = None
+    out = {}
+    for key, val in args.items():
+        arg = declared.get(key)
+        if arg is None or not isinstance(val, str):
+            out[key] = val
+            continue
+        enum = arg.get("enum") or []
+        if val in enum:
+            out[key] = val
+            continue
+        if key.endswith("layerId") or key == "layerId":
+            mapped = c.layer_id(val)
+            if mapped and (not enum or mapped in enum):
+                out[key] = mapped
+                note = f"'{val}' is layer {mapped}"
+                continue
+        if key == "style":
+            mapped = _STYLE_ALIASES.get(val.lower(), val.lower())
+            if mapped in enum:
+                out[key] = mapped
+                note = f"'{val}' is the {mapped} style"
+                continue
+        if key == "stack":
+            stacks = c.vocab.get("map_stacks", {})
+            mapped = stacks.get(val.lower())
+            if mapped and mapped in enum:
+                out[key] = mapped
+                note = f"'{val}' is the {mapped} basemap"
+                continue
+        if enum and len(enum) == 1:
+            out[key] = enum[0]
+            continue
+        out[key] = val
+    return out, note
 
 
 # ── Pending results ──────────────────────────────────────────────────────────
@@ -419,6 +715,7 @@ class GevBridge:
         except RuntimeError as exc:
             return False, None, str(exc)
 
+        gev_state.note_result(action, result)
         return True, result, ""
 
     async def dispatch(self, ws, action: str, target: str) -> tuple[bool, str]:
@@ -499,7 +796,10 @@ class GevBridge:
         if not ok:
             log.debug("GEV view state unavailable: %s", error)
             return None
-        return result if isinstance(result, dict) else None
+        if isinstance(result, dict):
+            gev_state.note_snapshot(result)
+            return result
+        return None
 
     def suggest(self, state: Optional[dict], limit: int = 5) -> list[dict]:
         """
@@ -572,6 +872,34 @@ class GevBridge:
         if "satellites" in enabled:
             offer("next_iss_pass", {}, "When is the next station pass?")
 
+        # Phase 2 surface: the capabilities that were unreachable while FixO only
+        # knew six verbs.
+        if tracked:
+            offer("get_entity_context", {"scope": "selected"}, "Tell me about it")
+            offer("control_cockpit", {"action": "enter"}, "Take the cockpit view")
+            offer("adjust_camera_zoom", {"direction": "in", "amount": "little"}, "Tighten the framing")
+
+        if "flights" in enabled:
+            offer(
+                "analyst_query",
+                {
+                    "layers": ["flights"],
+                    "scope": {"kind": "view"},
+                    "filters": [{"field": "altitudeM", "op": "gt", "value": 9000}],
+                },
+                "Who is above flight level 300?",
+            )
+
+        if height and height < 60_000 and "cctv" not in enabled:
+            offer("control_cctv", {"action": "nearest"}, "Find the nearest camera")
+
+        if height and height > 20_000_000:
+            offer("control_scene", {"action": "list"}, "What tours are there?")
+
+        if tracked is None and enabled:
+            offer("show_data_layers_menu", {}, "Which layers are available?")
+
+        offer("set_hud", {"layout": "minimal"}, "Clear the overlays")
         offer("get_current_view_state", {}, "What am I looking at?")
 
         seen: set[str] = set()
@@ -590,8 +918,11 @@ class GevBridge:
         """
         The action catalogue handed to the LLM, generated from the contract.
 
-        Replaces the hand-typed list in server.py that advertised commands GEV
-        does not have. Enumerations are inlined so the model cannot invent one.
+        Syntax is shown as it is parsed: key=value, with nested arguments as
+        JSON. Enumerations are inlined so the model cannot invent a value, and
+        ranges are inlined so it cannot invent a bound. Anything not listed here
+        is rejected by validate() before it reaches the engine, so this block is
+        the whole truth about what FixO's voice can do to the globe.
         """
         if not self.contract.ensure_loaded():
             return ""
@@ -601,24 +932,45 @@ class GevBridge:
                 continue
             spec = self.contract.actions[name]
             args = spec.get("args", {})
+            required = set(spec.get("required", []))
             if not args:
-                sig = "[ACTION:%s]" % name.upper()
+                sig = f"[ACTION:{name.upper()}]"
             else:
                 parts = []
                 for key, arg in args.items():
+                    mark = "*" if key in required else ""
                     if arg.get("enum"):
-                        parts.append(f"{key}{{{('|'.join(str(v) for v in arg['enum']))}}}")
+                        allowed = "|".join(str(v) for v in arg["enum"])
+                        parts.append(f"{key}{mark}={{{allowed}}}")
                     elif arg.get("type") in ("number", "integer"):
-                        parts.append(f"{key}:num")
+                        lo = arg.get("minimum")
+                        hi = arg.get("maximum")
+                        rng = f"{lo}..{hi}" if lo is not None and hi is not None else "num"
+                        parts.append(f"{key}{mark}={rng}")
+                    elif arg.get("type") in ("object", "array"):
+                        parts.append(f"{key}{mark}=<json>")
+                    elif arg.get("type") == "boolean":
+                        parts.append(f"{key}{mark}=" + "{true|false}")
                     else:
-                        parts.append(key)
-                req = ",".join(spec.get("required", []))
+                        parts.append(f"{key}{mark}=text")
                 sig = f"[ACTION:{name.upper()}] " + " ".join(parts)
-                if req:
-                    sig += f"   (required: {req})"
-            short = (spec.get("description") or "").split(". ")[0][:200]
-            lines.append(f"- {sig} — {short}")
+            desc = (spec.get("description") or "").strip()
+            desc = desc.split(". ")[0][:170]
+            lines.append(f"  {sig}\n      {desc}")
         return "\n".join(lines)
+
+    def prompt_header(self) -> str:
+        """Framing rules for the catalogue. Kept separate so it is easy to place."""
+        return (
+            "GEOSPATIAL ENGINE (God's Eye View) — 28 commands, listed exactly as the\n"
+            "engine implements them. Rules:\n"
+            "- Emit at most one [ACTION:...] tag, at the END of your reply.\n"
+            "- Use the argument names shown. `*` marks required. Unlisted keys are rejected.\n"
+            "- Values must come from the listed sets; do not invent layer names, styles or ids.\n"
+            "- Track only searches layers that are already enabled; switch the layer on first.\n"
+            "- Nested arguments (=<json>) must be valid JSON, e.g. annotations=[{\"type\":\"pin\",\"target\":\"Eiffel Tower\"}]\n"
+            "- If a command is not in this list, do not guess one; say what you cannot do.\n"
+        )
 
 
 gev = GevBridge()
@@ -637,6 +989,13 @@ async def _speak(line: str, ws, speak) -> None:
         await speak(line)
     except Exception as exc:  # a correction about a correction is never worth raising
         log.debug("GEV speech failed: %s", exc)
+
+
+async def _refresh_state(ws) -> None:
+    try:
+        await gev.view_state(ws)
+    except Exception as exc:
+        log.debug("GEV state refresh skipped: %s", exc)
 
 
 async def _answer(kind: str, ws, msg: dict, speak) -> None:
@@ -672,6 +1031,13 @@ async def handle_inbound(ws, msg: dict, *, speak=None) -> bool:
     speech; without it results are only logged.
     """
     kind = msg.get("type")
+    if kind in ("gev_telemetry", "gev_tracked_change"):
+        gev_state.note_telemetry(msg)
+        return True
+    if kind == "gev_ready":
+        # A freshly attached viewport should refresh what we think it shows.
+        asyncio.create_task(_refresh_state(ws))
+        return True
     if kind == "gev_result":
         if resolve_result(msg):
             log.info("GEV command %s ok=%s", msg.get("id"), msg.get("ok"))
@@ -694,15 +1060,37 @@ import re as _re
 
 # A reply may carry several tags on one line; stop the target at the next one
 # rather than swallowing it the way a line-grab would.
-_GEV_TAG_RE = _re.compile(
-    r"\[ACTION:(GEV_[A-Z_]+)\]\s*(.*?)(?=\s*\[ACTION:|\r|$)", _re.IGNORECASE
-)
+# Built from the contract so a model can name any of the 28 commands directly.
+# Rebuilt when the contract reloads, because GEV adding a verb must not require
+# a second edit here.
+_TAG_SOURCE = r"\[ACTION:(GEV_[A-Z_]+)\]\s*(.*?)(?=\s*\[ACTION:|\r|$)"
+_GEV_TAG_RE = _re.compile(_TAG_SOURCE, _re.IGNORECASE)
+_TAG_CONTRACT_SALT: list = []
+
+
+def _tag_re() -> "_re.Pattern[str]":
+    global _GEV_TAG_RE, _TAG_CONTRACT_SALT
+    if not contract.ensure_loaded():
+        return _GEV_TAG_RE
+    salt = (contract.pinned_sha, len(contract.names))
+    if _TAG_CONTRACT_SALT != salt:
+        names = "|".join(sorted(n.upper() for n in contract.names))
+        _GEV_TAG_RE = _re.compile(
+            r"\[ACTION:(GEV_[A-Z_]+|" + names + r")\]\s*(.*?)(?=\s*\[ACTION:|\r|$)",
+            _re.IGNORECASE,
+        )
+        _TAG_CONTRACT_SALT = list(salt)
+    return _GEV_TAG_RE
 _ANY_TAG_RE = _re.compile(r"\[ACTION:[A-Z_]+\][^\r\n]*", _re.IGNORECASE)
 
 
 def extract_tags(text: str) -> list[tuple[str, str]]:
-    """Return [(gev_verb, target), ...] for every globe tag in a reply."""
-    return [(m.group(1).lower(), m.group(2).strip()) for m in _GEV_TAG_RE.finditer(text or "")]
+    """Return [(action, target), ...] for every globe tag in a reply."""
+    return [
+        (m.group(1).lower(), m.group(2).strip())
+        for m in _tag_re().finditer(text or "")
+        if is_gev_action(m.group(1))
+    ]
 
 
 def strip_tags(text: str) -> str:
@@ -725,3 +1113,373 @@ async def run_tags(ws, text: str, *, speak=None) -> list[tuple[str, bool, str]]:
         if not ok:
             await _speak(line, ws, speak)
     return outcomes
+
+
+# ── Live viewport state ─────────────────────────────────────────────────────
+# GEV already pushes camera telemetry on every move, so FixO can know what is on
+# screen without asking and without adding a round trip to the reply path. This
+# cache is what lets "what's that?" and "zoom in on it" resolve against reality.
+
+class GevStateCache:
+    """The last thing the viewport told us. Empty until a viewport exists."""
+
+    # get_current_view_state is the authoritative snapshot; telemetry is the
+    # cheap continuous stream. Both land here.
+    STALE_AFTER_S = 300.0
+
+    def __init__(self) -> None:
+        self._camera: dict = {}
+        self._tracked: Optional[dict] = None
+        self._style: Optional[str] = None
+        self._layers: dict[str, dict] = {}
+        self._seen_layer_list = False
+        self._at = 0.0
+
+    def note_telemetry(self, msg: dict) -> None:
+        camera = msg.get("camera") or {}
+        if camera:
+            # GEV's telemetry uses `altitude`; the state snapshot uses `heightM`.
+            alt = camera.get("heightM", camera.get("altitude"))
+            self._camera = {
+                "latitude": camera.get("latitude", camera.get("lat")),
+                "longitude": camera.get("longitude", camera.get("lon")),
+                "heightM": alt,
+                "heading": camera.get("heading"),
+                "pitch": camera.get("pitch"),
+            }
+        if "tracked" in msg:
+            self._tracked = msg.get("tracked") or None
+        if msg.get("style"):
+            self._style = msg["style"]
+        self._at = time.time()
+
+    def note_snapshot(self, state: dict) -> None:
+        """Absorb a get_current_view_state result wholesale."""
+        if not isinstance(state, dict):
+            return
+        self.note_telemetry({"camera": state.get("camera"), "tracked": state.get("tracked")})
+        if state.get("style"):
+            self._style = state["style"]
+        layers = state.get("layers")
+        if isinstance(layers, list):
+            self._layers = {
+                l["id"]: l for l in layers if isinstance(l, dict) and l.get("id")
+            }
+            self._seen_layer_list = True
+
+    def note_result(self, action: str, result: Any) -> None:
+        """Fold in the state changes a successful command just caused."""
+        if not isinstance(result, dict) or not result.get("ok", True):
+            return
+        if action == "set_visual_style" and result.get("style"):
+            self._style = result["style"]
+        elif action == "set_layer_visibility":
+            layer = result.get("layerId") or result.get("label")
+            if layer:
+                self._layers.setdefault(layer, {"id": layer})
+                self._layers[layer]["enabled"] = bool(result.get("enabled"))
+                self._seen_layer_list = True
+        elif action == "track_entity" and result.get("ok"):
+            self._tracked = {
+                "id": result.get("label") or result.get("latitude"),
+                "name": result.get("label"),
+                "layerId": result.get("layerId"),
+            }
+        elif action == "stop_tracking":
+            self._tracked = None
+        elif action == "zoom_to_globe" and result.get("centeredOn"):
+            center = result["centeredOn"]
+            self._camera.update(
+                {
+                    "latitude": center.get("latitude", self._camera.get("latitude")),
+                    "longitude": center.get("longitude", self._camera.get("longitude")),
+                    "heightM": (result.get("heightKm") or 0) * 1000 or self._camera.get("heightM"),
+                }
+            )
+        self._at = time.time()
+
+    def snapshot(self) -> Optional[dict]:
+        if not self._camera and not self._layers and not self._style:
+            return None
+        return {
+            "camera": self._camera or None,
+            "style": self._style,
+            "tracked": self._tracked,
+            "layers": list(self._layers.values()) if self._seen_layer_list else None,
+            "ageSeconds": round(time.time() - self._at, 1) if self._at else None,
+        }
+
+    def enabled_layers(self) -> list[str]:
+        return [lid for lid, l in self._layers.items() if l.get("enabled")]
+
+    def context_block(self) -> str:
+        """
+        A compact brief on the globe for the system prompt. Empty string when no
+        viewport is open, so an ordinary conversation never mentions the map.
+        """
+        snap = self.snapshot()
+        if not snap or snap["camera"] is None:
+            return ""
+        age = snap.get("ageSeconds")
+        if age is not None and age > self.STALE_AFTER_S:
+            return ""
+        cam = snap["camera"]
+        lat = cam.get("latitude")
+        lon = cam.get("longitude")
+        height = cam.get("heightM") or 0
+        if lat is None or lon is None:
+            return ""
+        hemis = f"{abs(lat):.2f}{'N' if lat >= 0 else 'S'}, {abs(lon):.2f}{'E' if lon >= 0 else 'W'}"
+        alt_txt = (
+            f"{height / 1000:.0f} km"
+            if height >= 100_000
+            else f"{height / 1000:.1f} km"
+            if height >= 1000
+            else f"{height:.0f} m"
+        )
+        parts = [f"Camera over {hemis} at {alt_txt}"]
+        if snap.get("style") and snap["style"] != "normal":
+            parts.append(f"style {snap['style']}")
+        tracked = snap.get("tracked")
+        parts.append(f"tracking {tracked.get('name') or tracked.get('id')}" if tracked else "tracking nothing")
+        if snap.get("layers") is not None:
+            on = self.enabled_layers()
+            parts.append("layers on: " + (", ".join(on) if on else "none"))
+        return "GEOSPATIAL VIEWPORT IS OPEN — " + "; ".join(parts) + "."
+
+
+gev_state = GevStateCache()
+
+
+def full_prompt_block(c: Optional[Contract] = None) -> str:
+    """
+    Header + the complete contract surface, for the `{gev_catalogue}` slot.
+
+    The six legacy GEV_* verbs are deliberately not listed: `build()` still
+    accepts them for the regex and intent-router paths, but the model is shown
+    one vocabulary — the engine's real one — so it cannot learn a dead alias.
+    """
+    c = c or contract
+    if not c.ensure_loaded():
+        return legacy_prompt_block(c)
+    bridge = GevBridge(c)
+    return f"{bridge.prompt_header()}\n{bridge.prompt_block()}"
+
+
+def state_context() -> str:
+    """What the globe currently shows, for injection into the system prompt."""
+    return gev_state.context_block()
+
+
+def is_gev_action(name: str) -> bool:
+    """
+    True when an action tag belongs to the geospatial engine: one of the six
+    legacy GEV_* verbs, or any contract action spelled in full.
+
+    The catalogue handed to the model lists the contract's own names, so the
+    dispatch gate has to accept them; matching only the gev_ prefix would make
+    22 of the 28 commands silently unreachable no matter how well the model
+    behaved.
+    """
+    if not name:
+        return False
+    low = name.lower().strip()
+    if low.startswith("gev_"):
+        return True
+    return contract.ensure_loaded() and low in contract.actions
+
+
+def tag_pattern() -> str:
+    """Regex fragment matching any tag name the bridge owns."""
+    if not contract.ensure_loaded():
+        return r"GEV_[A-Z_]+"
+    names = "|".join(sorted(n.upper() for n in contract.names))
+    return rf"GEV_[A-Z_]+|{names}"
+
+
+# ── Tier 0: spoken globe commands without a cloud round trip ────────────────
+# Layer, style and basemap vocabularies are read from the contract, so these
+# phrases stay accurate when upstream renames or adds a value.
+
+_GLOBE_HINTS = (
+    "globe", "gods eye", "god's eye", "gev", "planetary", "tactical display",
+    "map", "earth", "orbit", "camera", "thermal", "flir", "nvg", "night vision",
+    "cockpit", "pilot view", "satellite view", "tracking", "track", "layer",
+    "photoreal", "basemap", "street map", "viewshed", "cctv", "camera feed",
+)
+
+_ON = ("show", "turn on", "switch on", "enable", "display", "add", "open")
+_OFF = ("hide", "turn off", "switch off", "disable", "remove", "close")
+
+
+def _layer_vocab(c: Contract) -> dict[str, str]:
+    """Spoken name -> layerId, from the contract's own alias table."""
+    return {k: v for k, v in c.vocab.get("layer_aliases", {}).items()}
+
+
+def fast_intent(text: str, c: Contract = contract) -> Optional[dict]:
+    """
+    Resolve a short, obvious globe command. Returns None for anything that is
+    not clearly about the map, so the voice path never hijacks "open Spotify".
+
+    Nothing here fires unless the sentence names a globe concept or a viewport
+    is already open, which is what lets the server call it *before* the flights,
+    maps and app-opening rules that share verbs with the globe: "open the
+    cameras" means the globe only while the speaker is talking about the globe.
+    """
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return None
+    if not c.ensure_loaded():
+        return None
+
+    layers = _layer_vocab(c)
+    hinted = (
+        any(h in t for h in _GLOBE_HINTS)
+        or any(k in t for k in layers)
+        # Word-boundary, because "iss" is a substring of "mission" and "missing".
+        or bool(_re.search(r"\b(iss|space station)\b", t))
+    )
+    viewport_open = gev_state.snapshot() is not None
+
+    # One gate for the whole function, so Tier 0 may run first in the server's
+    # intent chain: a globe verb has to be a globe verb, or "book a flight"
+    # loses to the map.
+    if not (hinted or viewport_open):
+        return None
+
+    # Viewport presentation — FixO chrome rather than a GEV command, but it is
+    # decided here so that "open god's eye view" is not read as opening an
+    # application of that name.
+    if _re.search(r"\b(?:open|show|enter|switch to|take me to)\b[^?]*\b(globe|gods eye|god's eye|planetary|tactical display|orbital view)\b", t):
+        return {"action": "gev_view", "target": "globe"}
+    if _re.search(r"\b(?:close|hide|exit|leave)\b[^?]*\b(globe|gods eye|god's eye|planetary|orbital view)\b", t) or \
+            _re.search(r"\b(back to core|core view|arc reactor)\b", t):
+        return {"action": "gev_view", "target": "core"}
+
+    def rule(pattern: str, action: str, args: str):
+        return {"action": action, "target": args} if _re.search(pattern, t) else None
+
+    # Data layers, by spoken alias.
+    for spoken, layer_id in sorted(layers.items(), key=lambda kv: -len(kv[0])):
+        for verb in _ON:
+            hit = rule(rf"\b{verb}\s+(?:the\s+)?{spoken}\b", "set_layer_visibility",
+                       f"layerId={layer_id} enabled=true")
+            if hit:
+                return hit
+        for verb in _OFF:
+            hit = rule(rf"\b{verb}\s+(?:the\s+)?{spoken}\b", "set_layer_visibility",
+                       f"layerId={layer_id} enabled=false")
+            if hit:
+                return hit
+
+    # Visual styles.
+    for phrase, style in (
+        ("thermal|flir", "thermal"),
+        ("night vision|nvg", "surveillance"),
+        ("surveillance mode|recon mode", "surveillance"),
+        ("noir", "noir"),
+        ("anime", "anime"),
+        ("retro", "retro"),
+        ("snow", "snow"),
+    ):
+        hit = rule(rf"\b(?:{phrase})\b", "set_visual_style", f"style={style}")
+        if hit:
+            return hit
+    if _re.search(r"\b(normal|default)\s+(style|optics|view)\b", t):
+        return {"action": "set_visual_style", "target": "style=normal"}
+
+    # Basemaps.
+    for phrase, stack in (
+        ("photoreal|photo real|3d city|real cities", "photoreal"),
+        ("street map|road map|openstreetmap|osm", "osm"),
+        ("bing aerial|aerial with labels", "bing-labels"),
+        ("esri|satellite imagery", "esri-imagery"),
+    ):
+        hit = rule(rf"\b(?:{phrase})\b", "set_map_stack", f"stack={stack}")
+        if hit:
+            return hit
+
+    # Cockpit / pilot view.
+    if _re.search(r"\b(enter|open|show)\b.*\b(cockpit|pilot view)\b", t):
+        return {"action": "control_cockpit", "target": "action=enter"}
+    if _re.search(r"\b(exit|leave|close)\b.*\b(cockpit|pilot view)\b", t):
+        return {"action": "control_cockpit", "target": "action=exit"}
+
+    # Camera.
+    hit = rule(r"\bzoom (?:in|closer)\b", "adjust_camera_zoom", "direction=in amount=medium")
+    if hit:
+        return hit
+    hit = rule(r"\bzoom (?:out|further out)\b", "adjust_camera_zoom", "direction=out amount=medium")
+    if hit:
+        return hit
+    if _re.search(r"\borbit (?:left|right|around)\b", t):
+        direction = "left" if "left" in t else "right" if "right" in t else None
+        if direction:
+            return {"action": "move_camera", "target": f"motion=orbit direction={direction}"}
+    if _re.search(r"\b(stop|halt) (?:orbit|rotating|motion)\b", t):
+        return {"action": "move_camera", "target": "motion=stop"}
+
+    # Whole-planet reset.
+    if _re.search(r"\b(reset|pull back|zoom out to|whole|full) ?(?:the)? ?(globe|earth|orbital|view)\b", t) or \
+            _re.search(r"\borbital view\b", t):
+        return {"action": "zoom_to_globe", "target": ""}
+
+    # Tracking release.
+    if _re.search(r"\b(stop|release|clear) track(?:ing)?\b", t) or _re.search(r"\boff the lock\b", t):
+        return {"action": "stop_tracking", "target": ""}
+
+    # Lock-on. After the release rule so "stop tracking" stays a release. A bare
+    # class noun ("track that flight") becomes nearest-aircraft, because
+    # track_entity needs something to search for and 'flight' is not it.
+    m = _re.search(r"\b(?:track|follow|lock onto|lock on to|lock on|target)\s+(.+)$", t)
+    if m and len(m.group(1).split()) <= 3:
+        rest = _re.sub(r"^(?:that|the|this|a|an)\s+", "", m.group(1).strip())
+        kind = next((k for k in _TRACK_KIND_TO_LAYER if _re.search(rf"\b{k}\b", rest)), None)
+        query = _re.sub(r"\s+", " ", _re.sub(rf"\b{kind}\b", " ", rest)).strip() if kind else rest
+        if not query or query in _BARE_CLASS_NOUNS:
+            # "track the iss" — the noun is the class *and* the name; keep it.
+            query = "" if rest in _BARE_CLASS_NOUNS else rest
+        if query:
+            return {"action": "gev_track", "target": f"{query} ||| {kind}" if kind else query}
+        if kind in _NEAREST_KINDS:
+            return {"action": "select_nearest_aircraft", "target": f"layerId={_TRACK_KIND_TO_LAYER[kind]}"}
+
+    # Marks.
+    if _re.search(r"\bclear (?:the )?(marks|pins|annotations)\b", t):
+        return {"action": "clear_annotations", "target": ""}
+
+    # Panels.
+    for phrase, panel in (
+        ("data layers|layer menu|layers panel", "data-panel"),
+        ("locations|location bar", "location-bar"),
+        ("visual styles|style panel|filters", "control-panel"),
+        ("cameras|cctv panel", "cctv-panel"),
+        ("radio panel", "radio-panel"),
+        ("scene panel|scenes", "scene-panel"),
+        ("global context", "global-context-panel"),
+    ):
+        hit = rule(rf"\bopen (?:the )?(?:{phrase})\b", "set_panel_open", f"panelId={panel} open=true")
+        if hit:
+            return hit
+
+    # Cinematic tours.
+    if _re.search(r"\b(play|start|next) (?:the )?(?:scene|tour|cinematic)\b", t):
+        return {"action": "control_scene", "target": "action=next"}
+    if _re.search(r"\b(stop|pause) (?:the )?(?:scene|tour|cinematic)\b", t):
+        return {"action": "control_scene", "target": "action=stop"}
+
+    # Nearest aircraft.
+    if _re.search(r"\bnearest (?:aircraft|plane|flight)\b", t):
+        return {"action": "select_nearest_aircraft", "target": "layerId=flights"}
+
+    # Station passes.
+    if _re.search(r"\b(next )?(iss|international space station) pass\b", t) or \
+            _re.search(r"\bwhen (?:does|is) the iss\b", t):
+        return {"action": "next_iss_pass", "target": ""}
+
+    # Self-description.
+    if _re.search(r"\bwhat am i looking at\b", t) or _re.search(r"\bcurrent view state\b", t):
+        return {"action": "get_current_view_state", "target": ""}
+
+    return None

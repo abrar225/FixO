@@ -630,14 +630,25 @@ gevConnector.init("gev-viewport-container", {
       const lonDir = lon >= 0 ? "E" : "W";
       coordsEl.textContent = `${Math.abs(lat).toFixed(2)}° ${latDir}, ${Math.abs(lon).toFixed(2)}° ${lonDir} // ${altKm}KM`;
     }
+    // Forward the stream GEV already pushes so FixO knows what is on screen
+    // without asking. This is what resolves "what's that?" and "zoom in on it".
+    socket.send({
+      type: "gev_telemetry",
+      camera: telemetry.camera,
+      tracked: telemetry.tracked ?? null,
+    });
   },
   onTrackedChange: (tracked) => {
     if (tracked) {
       statusEl.textContent = `TARGET LOCKED // ${(tracked.name || tracked.id).toUpperCase()}`;
     }
+    socket.send({ type: "gev_tracked_change", tracked: tracked ?? null });
   },
   onReady: () => {
     console.log("[J.A.R.V.I.S.] God's Eye View planetary engine synchronized.");
+    // Asks the server to pull one authoritative snapshot (style, layers, counts);
+    // everything after this arrives free via the telemetry stream above.
+    socket.send({ type: "gev_ready" });
   },
   onModeChange: (mode) => {
     if (mode === "globe") {

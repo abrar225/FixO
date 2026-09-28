@@ -423,6 +423,7 @@ When an action tag (`[ACTION:NAME] target`) or an intent payload is extracted:
    - **Work Mode**: Spawns terminal sessions running `opencode` or `ollama`.
 3. Circuit breaker protection in `applescript.py` wraps `osascript` execution with a 5-second hard timeout to prevent hangs.
 4. Execution results are serialized into chat event cards (`chat_event`) and pushed to the client WebSocket for display in the chat drawer.
+5. **God's Eye View actions bypass `actions.py`.** `gev_owns(action)` routes any of the 28 contract names through `gev_bridge.GevBridge.dispatch`, which validates against `config/gev_contract.json`, sends one `gev_command` frame, and awaits the host's `gev_result` before speaking. Tier 0 (`gev_bridge.fast_intent`) is consulted at section 3.5 of `detect_action_fast` — above the flights, maps and app rules whose vocabulary the globe shares — and self-gates on a globe word or an open viewport. See `GEV.md`.
 
 ### 4.5 Voice Output Loop (Audio Out)
 
@@ -831,12 +832,15 @@ classDiagram
   ```json
   { "type": "gev_suggestions", "suggestions": [ { "label": "Show the satellites", "action": "set_layer_visibility", "args": { "layerId": "satellites", "enabled": true } } ], "camera": {}, "tracked": null }
   ```
-- **Host -> server frames** (`gev_result` correlates to a `gev_command` id and is what lets FixO report failure instead of promising success; `gev_suggest` and `gev_invoke` are emitted when the viewport opens or a suggestion chip is tapped):
+- **Host -> server frames** (`gev_result` correlates to a `gev_command` id and is what lets FixO report failure instead of promising success; `gev_suggest` and `gev_invoke` are emitted when the viewport opens or a suggestion chip is tapped; the last three are the continuous state stream that `GevStateCache` reduces into the system prompt, so FixO knows what it is looking at without a round trip):
   ```json
   { "type": "gev_result", "id": "cmd_...", "ok": true, "result": { "label": "Dubai" } }
   { "type": "gev_result", "id": "cmd_...", "ok": false, "error": "Nothing matched \"XX999\"" }
   { "type": "gev_suggest" }
   { "type": "gev_invoke", "action": "zoom_to_globe", "args": {} }
+  { "type": "gev_telemetry", "camera": { "lat": 25.2, "lon": 55.27, "altitude": 900000 }, "tracked": null }
+  { "type": "gev_tracked_change", "tracked": { "id": "BAW123", "name": "BAW123" } }
+  { "type": "gev_ready" }
   ```
   The old `{ "type": "gev_action", ... }` frame is gone: it carried hand-mapped verbs
   (`track_aircraft`, `set_style`) that God's Eye View does not implement, and nothing

@@ -132,6 +132,48 @@ LLM's action catalogue from the same file, so prompt and engine cannot disagree.
 
 ---
 
+## Speaking the whole engine
+
+All 28 actions are reachable from voice, not just the six verbs FixO started with.
+Three layers make that work, and all three read `config/gev_contract.json`:
+
+**1. Tags.** `[ACTION:FLY_TO_LOCATION] Dubai` parses for any contract name — the tag
+regex is rebuilt from the vocabulary, so adding an upstream action needs no parser
+change. `[ACTION:X]` for an unknown `X` is stripped, never executed.
+
+**2. Argument syntax.** One target string, three accepted shapes, tried in order:
+
+| shape | example | notes |
+|---|---|---|
+| JSON | `{"query":"Dubai","rangeM":900000}` | whole target parsed as one object |
+| `key=value` | `query=Dubai rangeM=900000` | quote- and brace-aware; nested JSON survives |
+| positional | `BAW123 \|\|\| flight` | fills required args first, then optionals, in schema order |
+
+Bare text with no `=` lands on that action's primary arg (`query` for
+`fly_to_location`/`track_entity`, `layerId` for `set_layer_visibility`, …), so
+`[ACTION:TRACK_ENTITY] BAW123` needs no ceremony. Values for `object`/`array` args are
+JSON-decoded; a malformed or wrongly-typed one is refused with a named reason
+(`annotations must be a JSON array.`) instead of being silently stringified and
+handed to GEV, which would then reject it with something unspeakable.
+
+**3. Tier-0 intent.** Globe commands answer from regex before any model is called, so
+"zoom in", "track that flight", "switch to thermal" cost no tokens and no latency. One
+gate covers the whole function: a rule fires only if the sentence names a globe concept
+(a globe word, a layer alias, `iss`) **or** a viewport is already open. That is what
+lets `detect_action_fast` call Tier 0 at section 3.5 — *above* the flights, maps and
+open/close-app rules that share its vocabulary. Without the gate, hoisting would turn
+"book a flight to Dubai" into a layer toggle; with it, `close the satellites` hides a
+layer instead of quitting an app called *Satellites*, and `track that flight BAW123`
+locks a callsign instead of searching for airfares.
+
+**State without a round-trip.** GEV already pushes `gev_telemetry` /
+`gev_tracked_change`; `GevStateCache` reduces those into one line ("camera over
+25.20N, 55.27E at 9000 km; style thermal; tracking BAW123") that is appended to the
+system prompt and goes quiet after `STALE_AFTER_S = 300`. FixO knows where you are
+looking without asking, and a failed command never dirties the cache.
+
+---
+
 ## Runtime shape
 
 - **The dev server is mandatory.** Provider keys are brokered by Vite
@@ -155,10 +197,17 @@ LLM's action catalogue from the same file, so prompt and engine cannot disagree.
 ```bash
 node scripts/extract_gev_contract.mjs --check   # CI drift gate
 .venv/bin/pytest tests/test_gev_bridge.py
+.venv/bin/python scripts/gev_e2e_probe.py       # needs FixO on :8340
 ```
 
 The drift gate fails when `config/gev_contract.json` no longer matches GEV source —
 i.e. someone upgraded GEV and forgot to re-baseline.
+
+The probe stands in for the viewport host over a real `/ws/voice` session: it answers
+`gev_command` truthfully and asserts that bad commands never reach the wire, that every
+correction is speakable, and that all 28 actions survive tag → validate → round-trip
+(8/8). Note it imports `gev_bridge` itself, so if the running daemon predates your last
+edit the parity checks disagree — restart FixO before believing a failure.
 
 ---
 

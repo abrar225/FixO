@@ -34,7 +34,8 @@ from gev_bridge import (
     handle_inbound as gev_inbound,
     run_tags as gev_run_tags,
     strip_tags as gev_strip_tags,
-    legacy_prompt_block as gev_prompt_block,
+    full_prompt_block as gev_prompt_block,
+    state_context as gev_state_context,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
@@ -286,6 +287,7 @@ async def voice_endpoint(ws: WebSocket):
                                 "You are FixO, a British butler and macOS developer assistant. "
                                 "Economy of language, max 1-2 sentences.\n\n"
                                 + gev_prompt_block()
+                                + ("\n\n" + gev_state_context() if gev_state_context() else "")
                             ),
                         },
                         {"role": "user", "content": user_text},
