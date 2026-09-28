@@ -40,6 +40,7 @@ from gev_bridge import (
     gev as GEV_BRIDGE,
     full_prompt_block as gev_prompt_block,
     state_context as gev_state_context,
+    host_summary as gev_host_summary,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
@@ -207,6 +208,9 @@ async def status():
         "use_local_brain": settings.use_local_brain,
         "ipc_socket": settings.native_ipc_socket,
         "ipc_clients": len(ipc_server.connected_clients),
+        # Which surface is showing the globe, if any. Without this, "the commands
+        # go nowhere" and "nobody opened the globe" are indistinguishable.
+        "geospatial": gev_host_summary(),
     }
 
 

@@ -38,6 +38,29 @@ CONTRACT_PATH = Path(__file__).resolve().parent / "config" / "gev_contract.json"
 # command in the WebView and reports back. A slow geocode should not hang a turn.
 COMMAND_TIMEOUT_S = 15.0
 
+# One exception, measured rather than guessed: switching on the CCTV layer pulls
+# a camera directory that takes ~11 s the first time in a session and 9 ms after
+# that. Under the default budget the first attempt is a coin flip, and a coin
+# flip that lands wrong looks exactly like FixO ignoring the globe.
+COMMAND_TIMEOUTS = {"set_layer_visibility": 25.0}
+
+# Layers the engine will only switch on when the camera is already over an area
+# that publishes them. Measured: all five refuse over the New Mexico desert and
+# all five enable over New York. The engine's own message is true but useless —
+# "Could not enable the requested layer" — so the bridge adds what it knows.
+def command_timeout(action: str) -> float:
+    """How long to wait for one action. A cold layer fetch earns a longer budget."""
+    return COMMAND_TIMEOUTS.get(action, COMMAND_TIMEOUT_S)
+
+
+REGION_GATED_LAYERS = {
+    "cctv": "a city with public cameras",
+    "bikeshare": "a city with a bike-share network",
+    "telegeography-submarine-cables": "a coastline the cables land on",
+    "local-datacenters": "the regions these are mapped in",
+    "local-dams": "a river basin with mapped dams",
+}
+
 # Spoken-English style words the model is told it may use, mapped onto the enum
 # GEV actually accepts. normalizeStyle() in gevActions.js does the same for
 # flir/nvg, but we validate before sending, so we need the table here too.
@@ -676,29 +699,49 @@ class _Hosts:
     def __init__(self) -> None:
         self._order: list = []
         self._listeners: list = []
+        self._labels: dict[int, str] = {}
 
-    def claim(self, ws) -> None:
-        self.listen(ws)
+    def claim(self, ws, label: Optional[str] = None) -> None:
+        self.listen(ws, label)
         if ws in self._order:
             self._order.remove(ws)
         self._order.append(ws)
+        if label:
+            self._labels[id(ws)] = label
 
     def release(self, ws) -> None:
         """The globe is gone, but the window may be opened again."""
         if ws in self._order:
             self._order.remove(ws)
 
-    def listen(self, ws) -> None:
+    def listen(self, ws, label: Optional[str] = None) -> None:
         if ws not in self._listeners:
             self._listeners.append(ws)
+        if label:
+            self._labels[id(ws)] = label
 
     def unlisten(self, ws) -> None:
         self.release(ws)
         if ws in self._listeners:
             self._listeners.remove(ws)
+        self._labels.pop(id(ws), None)
 
     def active(self):
         return self._order[-1] if self._order else None
+
+    def label_for(self, ws) -> str:
+        # A connection that never introduced itself is the browser tab: that is
+        # the only client that predates the label, and the native app says so.
+        return self._labels.get(id(ws), "browser")
+
+    def summary(self) -> dict:
+        """Who is showing the globe, for /api/status and for debugging."""
+        active = self.active()
+        return {
+            "hosts": len(self._order),
+            "listeners": len(self._listeners),
+            "displaying": self.label_for(active) if active is not None else None,
+        }
 
     def display_for(self, speaker) -> tuple:
         """Who should show the globe, and who else needs to hear about it."""
@@ -729,6 +772,11 @@ def _dedupe(items: list) -> list:
 
 
 hosts = _Hosts()
+
+
+def host_summary() -> dict:
+    """What /api/status reports: is the globe up, and who is showing it."""
+    return hosts.summary()
 
 
 def release_host(ws) -> None:
@@ -791,7 +839,7 @@ class GevBridge:
         ws,
         action: str,
         args: dict,
-        timeout: float = COMMAND_TIMEOUT_S,
+        timeout: Optional[float] = None,
     ) -> tuple[bool, Any, str]:
         """
         Send one validated command and await the engine's answer.
@@ -800,6 +848,8 @@ class GevBridge:
         path fired commands and never read the reply, so a hard failure still
         earned a 'Very good, sir.'
         """
+        if timeout is None:
+            timeout = command_timeout(action)
         ok, reason = validate(action, args, self.contract)
         if not ok:
             log.warning("GEV command rejected before send: %s (%s)", action, reason)
@@ -876,6 +926,14 @@ class GevBridge:
 
         ok, result, error = await self.send(ws, gev_action, args)
         if not ok:
+            # The engine is right that it could not switch the layer on, and
+            # useless about why. These five are region-gated: they need the
+            # camera over somewhere that publishes them.
+            layer = str(args.get("layerId") or "")
+            if (gev_action == "set_layer_visibility" and args.get("enabled")
+                    and layer in REGION_GATED_LAYERS
+                    and "could not enable" in (error or "").lower()):
+                error = f"{error} — it only has data over {REGION_GATED_LAYERS[layer]}"
             # The note from build() usually explains the mismatch better than the
             # schema error does: "'weather' is not a known layer" beats a bare
             # list of 14 valid ids.
@@ -1142,6 +1200,8 @@ class GevBridge:
             "- Use the argument names shown. `*` marks required. Unlisted keys are rejected.\n"
             "- Values must come from the listed sets; do not invent layer names, styles or ids.\n"
             "- Track only searches layers that are already enabled; switch the layer on first.\n"
+            "- `fly_to_location` answers as soon as the flight *starts*. Pass `waitForArrival:true`\n"
+            "  when what you say next depends on having got there (\"what am I looking at\", \"track the nearest\").\n"
             "- Nested arguments (=<json>) must be valid JSON, e.g. annotations=[{\"type\":\"pin\",\"target\":\"Eiffel Tower\"}]\n"
             "- If a command is not in this list, do not guess one; say what you cannot do.\n"
         )
@@ -1183,6 +1243,16 @@ async def _answer(kind: str, ws, msg: dict, speak) -> None:
     action = str(msg.get("action") or "")
     args = msg.get("args") or {}
     ok, result, error = await gev.send(ws, action, args)
+    # Tell the surface that owns the chip what happened. A button that dimmed on
+    # click and then stayed dim looks the same whether the globe obeyed or
+    # refused, and the refusal is the one the user needs to see.
+    echo = {"type": "gev_invoke_result", "action": action, "ok": ok,
+            "error": error or None}
+    for sink in _dedupe([s for s in (ws, hosts.active()) if s is not None]):
+        try:
+            await sink.send_json(echo)
+        except Exception:
+            continue
     if ok:
         log.info("GEV chip: %s", gev.ack(action, args))
         return
@@ -1197,23 +1267,24 @@ async def handle_inbound(ws, msg: dict, *, speak=None) -> bool:
     speech; without it results are only logged.
     """
     kind = msg.get("type")
+    client = msg.get("client")  # "native" from FixO.app; absent means the tab
     if kind in ("gev_telemetry", "gev_tracked_change"):
         # A camera stream proves this connection is a viewport, but it must not
         # *re-order* the hosts: telemetry arrives continuously, so letting it
         # claim would let a globe that happens to be animating steal the role
         # back mid-command. Handover is gev_ready's job.
         if not hosts.is_host(ws):
-            hosts.claim(ws)
+            hosts.claim(ws, client)
         gev_state.note_telemetry(msg)
         return True
     if kind == "gev_ready":
-        hosts.claim(ws)
+        hosts.claim(ws, client)
         # A freshly attached viewport should say what it shows, and what to do next.
         asyncio.create_task(_refresh_state(ws, speak))
         return True
     if kind == "gev_host_listen":
         # A native window that is open-able but not yet showing a globe.
-        hosts.listen(ws)
+        hosts.listen(ws, client)
         return True
     if kind == "gev_host_release":
         hosts.release(ws)

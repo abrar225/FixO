@@ -1157,3 +1157,101 @@ def test_a_command_in_flight_when_the_viewport_dies_fails_at_once():
     assert ok is False
     assert "went away" in error, error
     assert elapsed < 1.0, f"should fail immediately, took {elapsed:.1f}s"
+
+
+def test_a_cold_layer_gets_a_longer_budget():
+    """
+    Enabling cctv pulls a camera directory: ~11 s once per session, 9 ms after.
+    Under the shared budget the first attempt is a coin flip, and a coin flip that
+    lands wrong is indistinguishable from FixO ignoring the globe.
+    """
+    from gev_bridge import COMMAND_TIMEOUT_S, command_timeout
+
+    assert command_timeout("set_layer_visibility") > COMMAND_TIMEOUT_S
+    assert command_timeout("zoom_to_globe") == COMMAND_TIMEOUT_S
+    # An explicit budget still wins; view_state asks for a short one on purpose.
+    assert command_timeout("get_current_view_state") == COMMAND_TIMEOUT_S
+
+
+def test_a_region_gated_layer_says_what_it_needs():
+    """
+    'Could not enable the requested layer' is true and useless. These five need
+    the camera over somewhere that publishes them — measured, not guessed.
+    """
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+
+    async def drive(action, target, result):
+        task = asyncio.create_task(GevBridge().dispatch(speaker, action, target))
+        cmd = None
+        for _ in range(500):
+            cmd = next((f for f in host.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                break
+            await asyncio.sleep(0.002)
+        assert cmd
+        resolve_result({"id": cmd["id"], "ok": True, "result": result})
+        return await task
+
+    ok, line = asyncio.run(drive(
+        "set_layer_visibility", "layerId=cctv enabled=true",
+        {"ok": False, "error": "Could not enable the requested layer"},
+    ))
+    assert ok is False
+    assert "city with public cameras" in line, line
+    assert "That did not take" in line
+
+
+def test_the_daemon_can_say_who_is_showing_the_globe():
+    """
+    'The commands go nowhere' and 'nobody opened the globe' look identical from
+    the outside, so the status endpoint has to be able to tell them apart.
+    """
+    from gev_bridge import host_summary
+
+    assert host_summary()["displaying"] is None
+    browser, native = FakeWS(), FakeWS()
+    hosts.claim(browser)                       # a tab that never introduced itself
+    assert host_summary()["displaying"] == "browser"
+    hosts.claim(native, "native")
+    summary = host_summary()
+    assert summary["displaying"] == "native"
+    assert summary["hosts"] == 2
+
+    release_host(native)
+    assert host_summary()["displaying"] == "browser"
+    release_host(browser)
+    assert host_summary()["displaying"] is None
+
+
+def test_a_chip_reports_back_to_the_surface_that_offered_it():
+    """
+    A tapped chip dims on click and stays dim whether the globe obeyed or
+    refused. The result has to travel back to whichever surface is showing the
+    chip — the tab that asked, and the window that ran it.
+    """
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+
+    async def run():
+        await handle_inbound(speaker, {"type": "gev_invoke",
+                                       "action": "zoom_to_globe", "args": {}})
+        cmd = None
+        for _ in range(500):
+            cmd = next((f for f in host.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                break
+            await asyncio.sleep(0.002)
+        assert cmd, "the chip command never reached the host"
+        resolve_result({"id": cmd["id"], "ok": True, "result": {"centeredOn": None}})
+        for _ in range(500):
+            if any(f.get("type") == "gev_invoke_result" for f in speaker.sent):
+                break
+            await asyncio.sleep(0.002)
+
+    asyncio.run(run())
+    for ws in (speaker, host):
+        echo = next((f for f in ws.sent if f.get("type") == "gev_invoke_result"), None)
+        assert echo, f"no result echoed to a surface: {ws.sent}"
+        assert echo["ok"] is True and echo["action"] == "zoom_to_globe"
+    gev_state.__init__()

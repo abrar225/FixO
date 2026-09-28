@@ -832,6 +832,14 @@ classDiagram
   ```json
   { "type": "gev_viewport", "mode": "globe", "host": "self" }
   ```
+- **God's Eye View chip result** (server -> the surface that tapped, and to the host; without it a dimmed button looks identical whether the globe obeyed or refused):
+  ```json
+  { "type": "gev_invoke_result", "action": "set_layer_visibility", "ok": false, "error": "Could not enable the requested layer" }
+  ```
+- **FixO listens** (host -> server: opens the native microphone for a window of seconds. `mode: "push_to_talk"` skips the wake gate; an always-open ear sends `mode: "wake"` instead):
+  ```json
+  { "type": "fixo_listen", "mode": "push_to_talk", "seconds": 8 }
+  ```
 - **God's Eye View Suggestions** (server -> host; generated from live engine state and re-checked against the contract, so every item is executable):
   ```json
   { "type": "gev_suggestions", "suggestions": [ { "label": "Show the satellites", "action": "set_layer_visibility", "args": { "layerId": "satellites", "enabled": true } } ], "camera": {}, "tracked": null }
@@ -842,9 +850,10 @@ classDiagram
   { "type": "gev_result", "id": "cmd_...", "ok": false, "error": "Nothing matched \"XX999\"" }
   { "type": "gev_suggest" }
   { "type": "gev_invoke", "action": "zoom_to_globe", "args": {} }
-  { "type": "gev_host_listen" }
+  { "type": "gev_host_listen", "client": "native" }
   { "type": "gev_host_release" }
   { "type": "gev_telemetry", "camera": { "lat": 25.2, "lon": 55.27, "altitude": 900000 }, "tracked": null }
+  { "type": "fixo_listen", "mode": "push_to_talk", "seconds": 8 }
   { "type": "gev_tracked_change", "tracked": { "id": "BAW123", "name": "BAW123" } }
   { "type": "gev_ready" }
   ```

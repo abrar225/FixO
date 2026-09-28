@@ -257,6 +257,26 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         sender.alphaValue = 0.35
     }
 
+    /// A dimmed button looks the same whether the globe obeyed or refused, so
+    /// the answer has to be written back onto the chip. Successes are usually
+    /// replaced anyway — the daemon re-offers commands after anything changes.
+    private func markChip(action: String, ok: Bool, error: String?) {
+        guard let button = chipStack?.arrangedSubviews.compactMap({ $0 as? NSButton })
+            .last(where: { $0.tag < chips.count && (chips[$0.tag]["action"] as? String) == action })
+        else { return }
+        let label = chips.indices.contains(button.tag)
+            ? (chips[button.tag]["label"] as? String ?? action) : action
+        if ok {
+            button.title = "✓ " + label
+            button.isEnabled = false
+            button.alphaValue = 0.5
+        } else {
+            button.title = String((error ?? "the globe refused").prefix(46))
+            button.contentTintColor = .systemRed
+            button.alphaValue = 1
+        }
+    }
+
     var isVisible: Bool { showing }
 
     func present() {
@@ -269,7 +289,7 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         guard pageReady else { return }
         inject(["source": "fixo_jarvis", "type": "gev_resume"])
         // Claiming is what a visible window is for: retire() gave the globe up.
-        send(["type": "gev_ready"])
+        send(["type": "gev_ready", "client": "native"])
     }
 
     func retire() {
@@ -281,7 +301,7 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         // Hand the globe back so the next command is not spent on a window
         // nobody is looking at. The listener registration stands: we can still
         // be asked to open it.
-        if pageReady { send(["type": "gev_host_release"]) }
+        if pageReady { send(["type": "gev_host_release", "client": "native"]) }
         NSLog("[GEV] viewport window retired")
     }
 
@@ -302,7 +322,7 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         // willing to host, not yet hosting.
         if !announced, type == "status" || type == "stt_mode" {
             announced = true
-            send(["type": "gev_host_listen"])
+            send(["type": "gev_host_listen", "client": "native"])
             if pageReady { notePageReady() }  // the daemon restarted, not us
         }
 
@@ -320,6 +340,10 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             var payload = obj
             payload["source"] = "fixo_jarvis"
             inject(payload)
+        case "gev_invoke_result":
+            markChip(action: obj["action"] as? String ?? "",
+                     ok: (obj["ok"] as? Bool) ?? false,
+                     error: obj["error"] as? String)
         case "audio":
             if let wav = obj["data"] as? String { speech.play(base64Wav: wav) }
         case "barge_in":
@@ -338,7 +362,7 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     func notePageReady() {
         pageReady = true
         if showing {
-            send(["type": "gev_ready"])
+            send(["type": "gev_ready", "client": "native"])
         } else {
             // Idle cost: a globe nobody can look at should not be rendering.
             inject(["source": "fixo_jarvis", "type": "gev_pause"])

@@ -116,6 +116,8 @@ other. `_Hosts` in `gev_bridge.py` therefore separates three roles:
 | `gev_viewport` + `host: self\|native` | presentation order; only the named receiver displays, so the tab unmounts rather than doubling up |
 | `gev_ready`, `gev_telemetry` | claims the **host** role; commands route to the most recent claimant, falling back to the speaker |
 | `gev_host_release` | window closed or retired — the globe is handed back, the invitation stands |
+| `client: "native"` | on any of the above, says who is sending it, so `/api/status` can name the surface showing the globe |
+| `gev_invoke_result` | server → whoever tapped a chip: the answer, so a chip can show ✓ or the refusal instead of just going dim |
 
 A hidden window is never a host: it is invited, presents itself, and only then
 announces `gev_ready`. With the native app not running at all, the browser mounts
@@ -276,7 +278,7 @@ through the same `gev_command` path FixO uses, then reading
 | `OPENSKY` (oauth) | aircraft | flights **8,179**, military **127** |
 | `AISSTREAM_API_KEY` | live ships | vessels **9,451** |
 | `FIRMS_MAP_KEY` | active fires | detections **146,126**, 0 of 5,000 API transactions used |
-| `TOMTOM_API_KEY` | real traffic | key live (66 of 40,000 requests today); the layer stays empty until the camera is low over a road network |
+| `TOMTOM_API_KEY` | real traffic | **authenticates but is not entitled.** Requests count against the budget (299 today of 40,000), yet the flow-tile endpoint answers `403 You are not allowed to access this endpoint`, so the layer renders nothing. See *Traffic needs a different TomTom product*. |
 | `TFL_APP_KEY` | London street cameras | JamCams work keyless; the key only raises the quota |
 | — | earthquakes **58**, satellites **11,516**, radio **750** | keyless sources, working |
 | `LAUNCH_LIBRARY` (unset) | higher mission quota | still returns 27 launches on the anonymous allowance |
@@ -300,6 +302,20 @@ through the same `gev_command` path FixO uses, then reading
    *was*. Telemetry corrects the cache within a second or two.
 4. **`OPENSKY_AUTH_MODE`** accepts `basic | oauth | auto | anon` upstream. We run
    `oauth`; `anon` is the no-credentials fallback if the token ever fails.
+
+**Traffic needs a different TomTom product.** The key in `.env` is valid — the dev
+broker proxies requests, they succeed authentication and consume daily budget —
+but TomTom's `traffic/map/4/tile/flow/relative/{z}/{x}/{y}` endpoint answers
+`403 Forbidden: You are not allowed to access this endpoint`. That is an
+entitlement on the key, not a FixO or GEV defect, and it is why `traffic` is the
+one layer that switches on and then shows nothing. Two ways out, both yours to
+choose: enable **Traffic** for the key in the TomTom dashboard, or delete
+`TOMTOM_API_KEY` — with no key the layer falls back to its built-in simulation,
+which is visibly fake but at least draws something.
+
+The broker deliberately returns a sanitized `{"error":"upstream"}` rather than the
+403, so the reason is only visible by asking TomTom directly. Worth knowing before
+an hour is spent debugging the globe.
 
 And the rule this sweep produced: GEV's bridge answers `ok: true` whenever the
 action *ran*, and an action can run and still refuse. `_Pending.resolve` reads the
