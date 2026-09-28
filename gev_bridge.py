@@ -602,8 +602,17 @@ class _Pending:
         fut = self._futures.pop(cid, None)
         if fut is None or fut.done():
             return
+        result = payload.get("result") or {}
         if payload.get("ok"):
-            fut.set_result(payload.get("result") or {})
+            # The bridge answers ok:true whenever the action ran at all. An action
+            # can still have refused: set_layer_visibility reports ok:false with a
+            # reason when the layer will not switch on. Trust the inner answer.
+            if isinstance(result, dict) and result.get("ok") is False:
+                fut.set_exception(
+                    RuntimeError(str(result.get("error") or "the engine refused the command"))
+                )
+            else:
+                fut.set_result(result)
         else:
             fut.set_exception(RuntimeError(payload.get("error") or "command failed"))
 

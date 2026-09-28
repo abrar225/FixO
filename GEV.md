@@ -254,6 +254,51 @@ native window plays its own audio instead of assuming a browser is listening.
 
 ---
 
+## Provider keys, measured
+
+Verified against the running engine (2026-09-28) by switching each layer on
+through the same `gev_command` path FixO uses, then reading
+`get_current_view_state`. Counts are global live totals, not local.
+
+| key | unlocks | what came back |
+|---|---|---|
+| `GOOGLE_MAPS_API_KEY` | photoreal 3D planet, place search | `fly_to_location {query:"Eiffel Tower", waitForArrival:true}` → 48.8541 N, 2.3010 E at 502 m |
+| `CESIUM_ION_TOKEN` | Bing stacks, world terrain | all four stacks switch: `bing-labels` `esri-imagery` `osm` `photoreal` |
+| `OPENSKY` (oauth) | aircraft | flights **8,179**, military **127** |
+| `AISSTREAM_API_KEY` | live ships | vessels **9,451** |
+| `FIRMS_MAP_KEY` | active fires | detections **146,126**, 0 of 5,000 API transactions used |
+| `TOMTOM_API_KEY` | real traffic | key live (66 of 40,000 requests today); the layer stays empty until the camera is low over a road network |
+| `TFL_APP_KEY` | London street cameras | JamCams work keyless; the key only raises the quota |
+| — | earthquakes **58**, satellites **11,516**, radio **750** | keyless sources, working |
+| `LAUNCH_LIBRARY` (unset) | higher mission quota | still returns 27 launches on the anonymous allowance |
+| `OPENAI_API_KEY` (**unset on purpose**) | GEV's own microphone | FixO stays the only listener and the only voice |
+
+`/api/setup/status` on the dev server reports presence, never the value:
+6 of 8 set, the two unset being the deliberate one and the optional one.
+
+**Four behaviours worth knowing before blaming a key:**
+
+1. **Some layers are region-gated.** `cctv`, `bikeshare`,
+   `telegeography-submarine-cables`, `local-datacenters` and `local-dams` answer
+   `Could not enable the requested layer` when the camera is outside their
+   coverage. Over New York every one of them switches on. This is the engine
+   being accurate, not broken.
+2. **Cold versus warm.** Enabling `cctv` for the first time takes over 11 s
+   (directory fetch); afterwards it is 9 ms. `COMMAND_TIMEOUT_S = 15` covers it,
+   but that one command can feel slow once per session.
+3. **A flight returns when it starts.** Unless `waitForArrival: true` is passed,
+   reading the view immediately after `fly_to_location` reports where the camera
+   *was*. Telemetry corrects the cache within a second or two.
+4. **`OPENSKY_AUTH_MODE`** accepts `basic | oauth | auto | anon` upstream. We run
+   `oauth`; `anon` is the no-credentials fallback if the token ever fails.
+
+And the rule this sweep produced: GEV's bridge answers `ok: true` whenever the
+action *ran*, and an action can run and still refuse. `_Pending.resolve` reads the
+inner `ok` too, so a layer that would not switch on is spoken as a failure with
+the engine's reason, never as "online, sir."
+
+---
+
 ## Testing
 
 ```bash

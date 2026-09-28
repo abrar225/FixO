@@ -1041,3 +1041,35 @@ def test_a_command_refreshes_the_chips_it_just_changed():
     assert "Show the satellites" not in labels, labels
     assert "When is the next station pass?" in labels, labels
     gev_state.__init__()
+
+
+def test_a_refusal_nested_in_a_successful_reply_is_still_a_refusal():
+    """
+    GEV's bridge answers ok:true whenever the action ran at all, and an action can
+    run and still refuse: set_layer_visibility reports ok:false with a reason when
+    a layer will not switch on. Confirming "cctv online, sir." for a layer that
+    never appeared is the exact lie this bridge was written to end.
+    """
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+
+    async def drive(action, target, result):
+        task = asyncio.create_task(GevBridge().dispatch(speaker, action, target))
+        cmd = None
+        for _ in range(500):
+            cmd = next((f for f in host.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                break
+            await asyncio.sleep(0.002)
+        assert cmd, f"{action} never reached the host"
+        resolve_result({"id": cmd["id"], "ok": True, "result": result})
+        return await task
+
+    ok, line = asyncio.run(drive(
+        "set_layer_visibility", "layerId=cctv enabled=true",
+        {"ok": False, "error": "Could not enable the requested layer"},
+    ))
+    assert ok is False
+    assert "could not enable" in line.lower(), line
+    assert gev_state.enabled_layers() == [], "a refused layer must not be remembered as on"
+    gev_state.__init__()
