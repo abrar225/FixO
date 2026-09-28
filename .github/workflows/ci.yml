@@ -69,6 +69,8 @@ jobs:
           python -m pytest -q
           tests/test_gev_bridge.py
           tests/test_ear_link.py
+          tests/test_fixo_actions.py
+          tests/test_daemon_capabilities.py
           tests/test_app_actions.py
           tests/test_intent_router.py
           tests/test_classifier.py

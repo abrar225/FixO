@@ -20,7 +20,7 @@ The system enforces a strict butler persona: dry British wit, extreme economy of
    - Compiles and launches the native Swift menu-bar agent (`FixONative`, `build/FixONative`).
    - A single `trap` tears all four down together on Ctrl+C.
 
-   > **Migration caveat, verified against `start.sh`:** `server.py` remains the capable monolith (full action dispatch, memory, lookups, ~30 REST routes), while `app.main:app` is the slimmed native daemon. Both import `gev_bridge`, so God's Eye View commands work under either; other capability gaps between the two entry points persist. See `GEV.md`.
+   > **Migration caveat, verified against `start.sh`:** `server.py` is still the monolith (~30 REST routes, browser automation, research, work mode, dispatch reporting, weather). `app.main:app` is no longer a stub, though: it has the microphone path (`ear_link.py` — streaming STT, wake gate, VAD barge-in), its own speech playback in the native app, all 28 God's Eye View commands via `gev_bridge`, and 17 everyday capabilities via `fixo_actions.py` (memory, tasks, applications, Spotify, terminals, folders, maps, flights, calendar/mail/Notes lookups, screen description). What is *not* wired answers honestly rather than confirming a lie, and the model is only shown what works. The remaining gap is the browser/research/build cluster plus the REST surface. See `GEV.md`.
 
 2. **Full-Duplex Voice & Ambient Audio Pipeline**:
    - **Intake**: Browser Web Speech API or streaming 16kHz 16-bit PCM mic audio over WebSocket (`/ws/voice`).

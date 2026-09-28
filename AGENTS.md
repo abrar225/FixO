@@ -18,7 +18,7 @@ When a user clones this repo and starts Codex, help them:
 11. Click to enable audio, speak to FixO
 
 ## Architecture
-- **Backend**: FastAPI + Python (`server.py`)
+- **Backend**: FastAPI + Python. Two entry points: `server.py` (the full monolith) and `app.main:app` (the native daemon `start.sh` boots). Shared modules — `gev_bridge.py` (globe), `ear_link.py` (microphone), `fixo_actions.py` (capabilities) — belong to neither entry point; put new capability there rather than duplicating it into either.
 - **Frontend**: Vite + TypeScript + Three.js (audio-reactive orb)
 - **Communication**: WebSocket (JSON messages + binary audio)
 - **AI Routing**: LiteLLM in-process
