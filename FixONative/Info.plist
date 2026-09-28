@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.fixo.native</string>
+	<key>CFBundleName</key>
+	<string>FixO</string>
+	<key>CFBundleDisplayName</key>
+	<string>FixO</string>
+	<key>CFBundleExecutable</key>
+	<string>FixO</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+
+	<!-- Menu-bar agent: no Dock icon. The app raises its own activation policy
+	     when the geospatial window opens, so a full window can still come forward. -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+
+	<!-- TCC reads these at the moment the API is first called. An unbundled
+	     binary never gets asked, so capture silently yields nothing. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>FixO listens for “hey FixO” and for your commands so it can act on them. Audio is transcribed on this Mac.</string>
+</dict>
+</plist>

@@ -85,18 +85,13 @@ for i in {1..60}; do
     sleep 0.3
 done
 
-# ── 4. FixO Native Menu Bar & Screen Perimeter Glow ─────────────────────────────
-if [ ! -f "build/FixONative" ] || [ -n "$(find FixONative/Sources -name '*.swift' -newer build/FixONative 2>/dev/null)" ]; then
-    echo "Compiling FixONative Swift module..."
-    mkdir -p build .swift_cache
-    swiftc -parse-as-library -D MULTI_FILE -module-cache-path .swift_cache \
-      FixONative/Sources/*.swift \
-      -o build/FixONative
-fi
+# ── 4. FixO Native App (menu bar, glow, geospatial viewport) ─────────────────────
+# A .app bundle, not a bare binary: macOS only offers the microphone to a bundled
+# app with a usage string and a code identity.
+./scripts/build_native.sh
 
-echo "Starting FixONative Menu Bar & Screen Perimeter Glow..."
-./build/FixONative &
-NATIVE_PID=$!
+echo "Starting FixO.app (menu bar, glow, geospatial viewport)..."
+open "build/FixO.app"
 
 echo "=========================================="
 echo " FixO Native is active (OS Daemon + Glow)"
@@ -104,6 +99,7 @@ echo " Zero browser overhead. RAM reclaimed: 2.5GB+"
 echo " Press Ctrl+C to stop all services.       "
 echo "=========================================="
 
-# Clean shutdown — kills OmniRoute, GEV, backend, and native overlay together
-trap "echo 'Shutting down FixO Native...'; kill $BACKEND_PID ${NATIVE_PID:-} ${OMNIROUTE_PID:-} ${GEV_PID:-} 2>/dev/null; pkill -P ${GEV_PID:-} 2>/dev/null; exit" SIGINT SIGTERM
+# Clean shutdown — kills OmniRoute, GEV, backend, and the native app together.
+# The app is launched with `open`, so it is not our child: match it by name too.
+trap "echo 'Shutting down FixO Native...'; kill $BACKEND_PID ${OMNIROUTE_PID:-} ${GEV_PID:-} 2>/dev/null; pkill -P ${GEV_PID:-} 2>/dev/null; pkill -x FixO 2>/dev/null; exit" SIGINT SIGTERM
 wait

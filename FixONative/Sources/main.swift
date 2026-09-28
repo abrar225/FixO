@@ -22,6 +22,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // second globe inside the browser tab.
         _ = GevViewport.shared
 
+        NSLog("[FixO Native] Microphone permission: \(NativeAudioEngine.permissionState()).")
         NSLog("[FixO Native] Daemon & Menu Bar controller initialized.")
     }
 
@@ -69,17 +70,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleAudio() {
         isAudioActive.toggle()
-        if isAudioActive {
-            do {
-                try audioEngine.startCapture()
-                NSLog("[FixO Native] Native 16kHz audio capture started.")
-            } catch {
-                NSLog("[FixO Native] Audio capture error: \(error)")
-                isAudioActive = false
-            }
-        } else {
+        guard isAudioActive else {
             audioEngine.stopCapture()
             NSLog("[FixO Native] Audio capture stopped.")
+            return
+        }
+        let state = NativeAudioEngine.permissionState()
+        guard state != "authorized" else { startCapture(); return }
+        NativeAudioEngine.requestPermission { granted in
+            NSLog("[FixO Native] Microphone was \(state); granted=\(granted)")
+            if granted { self.startCapture() } else { self.isAudioActive = false }
+        }
+    }
+
+    private func startCapture() {
+        do {
+            try audioEngine.startCapture()
+            NSLog("[FixO Native] Native 16kHz audio capture started.")
+        } catch {
+            NSLog("[FixO Native] Audio capture error: \(error)")
+            isAudioActive = false
         }
     }
 
