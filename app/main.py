@@ -30,6 +30,7 @@ from app.db.connection import get_connection
 from app.audio.tts_worker import synthesize_speech
 from app.tools.terminal import HeadlessTerminalSession
 from app.tools.applescript import safe_osascript
+from ear_link import EarLink
 from gev_bridge import (
     handle_inbound as gev_inbound,
     run_tags as gev_run_tags,
@@ -237,11 +238,122 @@ async def voice_endpoint(ws: WebSocket):
     await ws.send_json({"type": "stt_mode", "mode": "native", "locale": "en-GB"})
     await ws.send_json({"type": "status", "state": "idle"})
 
+    ear = None          # EarLink, built on the first microphone frame
+    ear_dead = False    # do not retry a failing subprocess on every 100 ms frame
+
+    async def _speak(text: str) -> None:
+        # On screen immediately, then spoken when synthesis lands: a correction
+        # should still appear if the voice takes a moment or fails.
+        await ws.send_json({"type": "chat_event", "text": text, "role": "assistant"})
+        try:
+            audio = await synthesize_speech(text)
+        except Exception as exc:
+            log.debug("Speech unavailable: %s", exc)
+            return
+        if not audio:
+            return
+        await ws.send_json({"type": "status", "state": "speaking"})
+        await ws.send_json(
+            {
+                "type": "audio",
+                "data": base64.b64encode(audio).decode("ascii"),
+                "text": text,
+            }
+        )
+
+    async def _on_wake() -> None:
+        await ipc_server.set_screen_glow(True)
+        await ws.send_json({"type": "status", "state": "listening"})
+
+    async def handle_text(user_text: str) -> None:
+        """
+        One utterance in, one answer out.
+
+        This is the single place a spoken sentence is handled, whether it arrives
+        as a browser Web-Speech transcript or as PCM through the native ear. Two
+        entry points into the brain is how one of them quietly stops working.
+        """
+        user_text = (user_text or "").strip()
+        if not user_text:
+            return
+
+        # Tier 0: an obvious globe command answers from the contract without a
+        # model round trip, so the globe feels instant.
+        gev_hit = gev_fast_intent(user_text)
+        if gev_hit:
+            _gev_ok, line = await GEV_BRIDGE.dispatch(
+                ws, gev_hit["action"], gev_hit.get("target", "")
+            )
+            if not _gev_ok:
+                log.warning("GEV command rejected: %s", line)
+            await _speak(line)
+            await ws.send_json({"type": "status", "state": "idle"})
+            return
+
+        # Activate screen glow telemetry during processing
+        await ipc_server.set_screen_glow(True)
+        await ws.send_json({"type": "status", "state": "thinking"})
+
+        # Stream LLM response
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are FixO, a British butler and macOS developer assistant. "
+                    "Economy of language, max 1-2 sentences.\n\n"
+                    + gev_prompt_block()
+                    + ("\n\n" + gev_state_context() if gev_state_context() else "")
+                ),
+            },
+            {"role": "user", "content": user_text},
+        ]
+
+        async def on_sentence(sentence: str):
+            clean = gev_strip_tags(sentence)
+            if not clean:
+                return
+            audio_bytes = await synthesize_speech(clean)
+            if audio_bytes:
+                b64 = base64.b64encode(audio_bytes).decode("ascii")
+                await ws.send_json({"type": "audio", "data": b64, "text": sentence})
+
+        response_text = await brain.stream_chat(
+            messages=messages,
+            on_sentence_chunk=lambda s: asyncio.create_task(on_sentence(s)),
+        )
+
+        # Globe commands the model asked for, validated against the
+        # contract; anything the engine rejects is spoken as a
+        # correction rather than left as a promise.
+        await gev_run_tags(ws, response_text, speak=_speak)
+
+        await ws.send_json({"type": "chat_event", "text": gev_strip_tags(response_text)})
+        await ws.send_json({"type": "status", "state": "idle"})
+        await ipc_server.set_screen_glow(False)
+
     try:
         while True:
             msg = await ws.receive()
-            if "bytes" in msg and msg["bytes"]:
-                # Native binary PCM frame intake
+
+            # ── Microphone: raw s16le 16 kHz mono from the native client ─────
+            audio = msg.get("bytes")
+            if audio:
+                if ear is None and not ear_dead:
+                    ear = EarLink(on_transcript=handle_text, on_wake=_on_wake)
+                    if await ear.start():
+                        log.info("Native ear open for this session.")
+                    else:
+                        ear_dead = True
+                        ear = None
+                        await ws.send_json(
+                            {
+                                "type": "stt_mode",
+                                "mode": "webspeech",
+                                "reason": "fixo_ear unavailable — transcribe on the client",
+                            }
+                        )
+                if ear is not None:
+                    await ear.feed(audio)
                 continue
 
             if "text" in msg and msg["text"]:
@@ -251,87 +363,11 @@ async def voice_endpoint(ws: WebSocket):
                 # God's Eye View frames: command results, suggestion requests,
                 # and chip taps. Same handler as the legacy backend, so the
                 # globe protocol exists in exactly one place.
-                async def _speak(text: str) -> None:
-                    # On screen immediately, then spoken when synthesis lands.
-                    await ws.send_json({"type": "chat_event", "text": text, "role": "assistant"})
-                    try:
-                        audio = await synthesize_speech(text)
-                    except Exception as exc:
-                        log.debug("GEV speech unavailable: %s", exc)
-                        return
-                    if not audio:
-                        return
-                    await ws.send_json({"type": "status", "state": "speaking"})
-                    await ws.send_json(
-                        {
-                            "type": "audio",
-                            "data": base64.b64encode(audio).decode("ascii"),
-                            "text": text,
-                        }
-                    )
-
                 if await gev_inbound(ws, data, speak=_speak):
                     continue
 
                 if msg_type == "transcript" and data.get("isFinal"):
-                    user_text = data.get("text", "")
-                    if not user_text.strip():
-                        continue
-
-                    # Tier 0: an obvious globe command answers from the contract
-                    # without a model round trip, so the globe feels instant.
-                    gev_hit = gev_fast_intent(user_text)
-                    if gev_hit:
-                        _gev_ok, line = await GEV_BRIDGE.dispatch(
-                            ws, gev_hit["action"], gev_hit.get("target", "")
-                        )
-                        if not _gev_ok:
-                            log.warning("GEV command rejected: %s", line)
-                        await _speak(line)
-                        await ws.send_json({"type": "status", "state": "idle"})
-                        continue
-
-                    # Activate screen glow telemetry during processing
-                    await ipc_server.set_screen_glow(True)
-                    await ws.send_json({"type": "status", "state": "thinking"})
-
-                    # Stream LLM response
-                    messages = [
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are FixO, a British butler and macOS developer assistant. "
-                                "Economy of language, max 1-2 sentences.\n\n"
-                                + gev_prompt_block()
-                                + ("\n\n" + gev_state_context() if gev_state_context() else "")
-                            ),
-                        },
-                        {"role": "user", "content": user_text},
-                    ]
-
-                    async def on_sentence(sentence: str):
-                        clean = gev_strip_tags(sentence)
-                        if not clean:
-                            return
-                        audio_bytes = await synthesize_speech(clean)
-                        if audio_bytes:
-                            import base64
-                            b64 = base64.b64encode(audio_bytes).decode("ascii")
-                            await ws.send_json({"type": "audio", "data": b64, "text": sentence})
-
-                    response_text = await brain.stream_chat(
-                        messages=messages,
-                        on_sentence_chunk=lambda s: asyncio.create_task(on_sentence(s)),
-                    )
-
-                    # Globe commands the model asked for, validated against the
-                    # contract; anything the engine rejects is spoken as a
-                    # correction rather than left as a promise.
-                    await gev_run_tags(ws, response_text, speak=_speak)
-
-                    await ws.send_json({"type": "chat_event", "text": gev_strip_tags(response_text)})
-                    await ws.send_json({"type": "status", "state": "idle"})
-                    await ipc_server.set_screen_glow(False)
+                    await handle_text(data.get("text", ""))
 
                 elif msg_type == "sleep":
                     await ipc_server.set_screen_glow(False)
@@ -346,5 +382,7 @@ async def voice_endpoint(ws: WebSocket):
     except Exception as e:
         log.warning(f"WebSocket session error: {e}")
     finally:
+        if ear is not None:
+            await ear.stop()
         gev_release_host(ws)
         await ipc_server.set_screen_glow(False)

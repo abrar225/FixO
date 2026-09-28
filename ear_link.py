@@ -1,0 +1,204 @@
+"""
+FixO's ear: raw 16 kHz PCM in, finished transcripts out.
+
+Both entry points need to listen — `server.py` (the capable monolith) and
+`app.main:app` (the slim native daemon). Duplicating the intake loop is how the
+two drift apart and one of them quietly stops hearing, so the ear lives here and
+both call it, exactly like `gev_bridge.py` does for the globe.
+
+What it owns:
+
+* `stt.EarDaemon` — the streaming `fixo_ear` subprocess that emits partials and
+  closes an utterance after trailing silence.
+* `stt.WakeWordDetector` — the "hey fixo" gate. While asleep with gating on, STT
+  stays cold and audio only collects in a short preroll ring; a detector hit
+  flushes that ring into STT so the words *after* the wake word are not lost.
+* `stt.SileroVad` — speech onset, used to interrupt playback ~90 ms sooner than
+  waiting for the first transcript fragment.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import logging
+import time
+from typing import Awaitable, Callable, Optional
+
+import stt
+
+log = logging.getLogger("fixo.ear")
+
+EAR_SAMPLE_RATE = 16_000
+# How much audio the wake gate keeps while cold. ~4 s at 16 kHz s16le mono.
+PREROLL_BYTES = 4 * EAR_SAMPLE_RATE * 2
+# How long the ear stays hot after a wake word, so "hey fixo, zoom in" arrives
+# as one utterance rather than a wake word and a dropped command.
+WAKE_CAPTURE_S = 6.0
+
+TranscriptCallback = Callable[[str], Awaitable[None]]
+WakeCallback = Callable[[], Awaitable[None]]
+OnsetCallback = Callable[[], Awaitable[None]]
+
+
+class EarLink:
+    """One streaming microphone session."""
+
+    def __init__(
+        self,
+        on_transcript: Optional[TranscriptCallback] = None,
+        on_wake: Optional[WakeCallback] = None,
+        on_speech_onset: Optional[OnsetCallback] = None,
+        locale: str = "en-GB",
+        silence_ms: int = 600,
+        gate_stt_on_wake: bool = False,
+    ) -> None:
+        self.on_transcript = on_transcript
+        self.on_wake = on_wake
+        self.on_speech_onset = on_speech_onset
+        self.locale = locale
+        self.silence_ms = silence_ms
+        self.gate_stt_on_wake = gate_stt_on_wake
+
+        self.daemon: Optional[stt.EarDaemon] = None
+        self.wake: Optional[stt.WakeWordDetector] = None
+        self.vad: Optional[stt.SileroVad] = None
+        self._pump: Optional[asyncio.Task] = None
+        self._preroll: collections.deque = collections.deque(maxlen=200)
+        self._preroll_bytes = 0
+        self._awake_until = 0.0
+        self._started = False
+        self.utterances = 0
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+
+    async def start(self) -> bool:
+        """Bring up STT, wake word and VAD. Returns False if STT is unavailable."""
+        if self._started:
+            return True
+        self._started = True
+
+        if not stt.ear_supported():
+            log.warning("fixo_ear unavailable — the ear is deaf, transcripts "
+                        "must come from the client")
+            return False
+        try:
+            self.daemon = stt.EarDaemon(locale=self.locale, silence_ms=self.silence_ms)
+            await self.daemon.start()
+        except Exception as exc:
+            log.warning("STT daemon failed to start: %s", exc)
+            self.daemon = None
+            return False
+
+        try:
+            self.wake = stt.WakeWordDetector()
+        except Exception as exc:
+            log.info("Wake-word engine unavailable: %s", exc)
+        try:
+            self.vad = stt.SileroVad()
+        except Exception as exc:
+            log.info("VAD gate unavailable: %s", exc)
+
+        self._pump = asyncio.create_task(self._drain())
+        log.info("Ear linked (locale=%s, wake gate=%s)", self.locale,
+                 "on" if self.gate_stt_on_wake else "off")
+        return True
+
+    async def stop(self) -> None:
+        if self._pump:
+            self._pump.cancel()
+            self._pump = None
+        if self.daemon:
+            try:
+                await self.daemon.stop()
+            except Exception:
+                pass
+        self.daemon = None
+        self._started = False
+
+    def health(self) -> dict:
+        return {
+            "started": self._started,
+            "ear": self.daemon.health() if self.daemon else None,
+            "wake": self.wake is not None,
+            "vad": self.vad is not None,
+            "awake": time.time() < self._awake_until,
+            "utterances": self.utterances,
+        }
+
+    # ── intake ───────────────────────────────────────────────────────────────
+
+    async def feed(self, pcm: bytes) -> None:
+        """Push one raw s16le 16 kHz mono frame from the microphone."""
+        if not pcm:
+            return
+
+        awake = time.time() < self._awake_until
+
+        if self.wake is not None:
+            try:
+                if self.wake.feed(pcm):
+                    await self._wake_hit()
+            except Exception as exc:
+                log.debug("wake detector drop: %s", exc)
+
+        if self.gate_stt_on_wake and not awake:
+            # Cold: keep the last few seconds so the wake utterance itself is not
+            # lost, but do not run STT on everything the room says.
+            self._remember(pcm)
+            return
+
+        if self.daemon and self.daemon.state == "running":
+            await self.daemon.feed(pcm)
+
+        if self.vad is not None and self.on_speech_onset is not None:
+            try:
+                if self.vad.feed(pcm):
+                    await self.on_speech_onset()
+            except Exception as exc:
+                log.debug("vad drop: %s", exc)
+
+    async def _wake_hit(self) -> None:
+        self._awake_until = time.time() + WAKE_CAPTURE_S
+        log.info("Wake word heard; ear open for %.0fs", WAKE_CAPTURE_S)
+        if self.on_wake:
+            await self.on_wake()
+        if self.gate_stt_on_wake and self.daemon and self.daemon.state == "running":
+            queued, self._preroll = list(self._preroll), collections.deque(maxlen=200)
+            self._preroll_bytes = 0
+            for buf in queued:
+                await self.daemon.feed(buf)
+
+    def _remember(self, pcm: bytes) -> None:
+        self._preroll.append(pcm)
+        self._preroll_bytes += len(pcm)
+        while self._preroll_bytes > PREROLL_BYTES and len(self._preroll) > 1:
+            self._preroll_bytes -= len(self._preroll.popleft())
+
+    # ── transcripts ──────────────────────────────────────────────────────────
+
+    async def _drain(self) -> None:
+        """Turn daemon events into transcript callbacks."""
+        assert self.daemon is not None
+        try:
+            async for evt in self.daemon.events():
+                kind = evt.get("type")
+                if kind == "error":
+                    log.warning("ear error: %s", str(evt)[:200])
+                    continue
+                if kind != "utterance_end":
+                    continue
+                text = (evt.get("text") or "").strip()
+                if not text:
+                    continue
+                self.utterances += 1
+                self._awake_until = 0.0
+                if self.on_transcript:
+                    try:
+                        await self.on_transcript(text)
+                    except Exception:
+                        log.exception("transcript handler failed")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("ear event pump died")
