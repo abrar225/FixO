@@ -1,0 +1,75 @@
+name: ci
+
+# The two checks that would have caught most of what went wrong here: the
+# contract drifting away from God's Eye View's real schema, and a Swift or
+# TypeScript file that no longer compiles. Both are silent locally — a stale
+# contract still *looks* right until a command fails on your machine.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  checks:
+    # AppKit / AVFoundation / WebKit code only compiles on macOS, and this is a
+    # macOS-only product; a Linux runner would not be testing what we ship.
+    runs-on: macos-14
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # The drift gate reads God's Eye View's source, which is git-ignored and
+      # reproduced by bootstrap. Clone it at the pinned SHA — no `npm ci`, the
+      # extractor only parses files.
+      - name: Fetch God's Eye View at the pinned commit
+        run: |
+          SHA="$(cat patches/gev-pin.txt)"
+          mkdir -p spike
+          git clone --depth 1 https://github.com/bilawalsidhu/gods-eye-view spike/gods-eye-view
+          git -C spike/gods-eye-view fetch --depth 1 origin "$SHA"
+          git -C spike/gods-eye-view checkout --detach FETCH_HEAD
+
+      - name: Contract must still match God's Eye View's schema
+        run: node scripts/extract_gev_contract.mjs --check
+
+      - name: Frontend must type-check
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      # The native client is compiled by start.sh, not by Xcode, so a broken
+      # Swift file is only discovered when someone runs it.
+      - name: Native client must compile
+        run: ./scripts/build_native.sh
+
+      # Deliberately the deterministic subset. The rest of the suite needs live
+      # provider keys, a running Ollama, installed Playwright browsers, or the
+      # local speech models under data/ and helpers/ — none of which exist on a
+      # CI runner, and a permanently red check teaches people to ignore it.
+      - name: Tests
+        run: >
+          python -m pytest -q
+          tests/test_gev_bridge.py
+          tests/test_ear_link.py
+          tests/test_app_actions.py
+          tests/test_intent_router.py
+          tests/test_classifier.py
+          tests/test_native_pipeline.py
