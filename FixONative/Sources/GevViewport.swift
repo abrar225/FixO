@@ -50,10 +50,8 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     static let shared = GevViewport()
 
     private let pageURL: URL
-    private let socketURL: URL
     private var web: WKWebView!
     private var window: NSWindow?
-    private var socket: URLSessionWebSocketTask?
     private var showing = false
     private var pageReady = false
     private var announced = false
@@ -61,14 +59,16 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     private var chipBar: NSView?
     private var chipStack: NSStackView?
     private let speech = SpeechPlayer()
+    private let link = FixoLink.shared
 
     private override init() {
         let env = ProcessInfo.processInfo.environment
         pageURL = URL(string: env["GEV_URL"] ?? "http://localhost:4173/")!
-        socketURL = URL(string: env["FIXO_WS"] ?? "ws://127.0.0.1:8340/ws/voice")!
         super.init()
+        link.onFrame = { [weak self] frame in self?.handle(frame) }
+        link.onLinkDown = { [weak self] in self?.announced = false }
         buildWebView()
-        connect()
+        link.start()
     }
 
     // MARK: - WebView
@@ -252,48 +252,16 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         retire()  // also hands the globe back
     }
 
-    // MARK: - Daemon link
+    // MARK: - Daemon frames
+    //
+    // Transport lives in FixoLink; this is the geospatial half of the protocol.
 
-    private func connect() {
-        let session = URLSession(configuration: .default)
-        let task = session.webSocketTask(with: socketURL)
-        socket = task
-        task.resume()
-        receive()
-        NSLog("[GEV] linked to \(socketURL.absoluteString)")
-    }
-
-    private func receive() {
-        socket?.receive { [weak self] result in
-            guard let self = self else { return }
-            // URLSession delivers on a background queue. WebKit treats a call
-            // from anywhere but the main thread as fatal, so everything below
-            // crosses over first.
-            DispatchQueue.main.async {
-                switch result {
-                case .failure(let error):
-                    NSLog("[GEV] link dropped: \(error.localizedDescription) — retrying in 4s")
-                    self.socket?.cancel()
-                    self.socket = nil
-                    self.pageReady = false
-                    self.announced = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.connect() }
-                case .success(let message):
-                    if case .string(let text) = message { self.handle(text) }
-                    self.receive()
-                }
-            }
-        }
-    }
-
-    private func handle(_ text: String) {
-        guard let data = text.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = obj["type"] as? String else { return }
+    private func handle(_ obj: [String: Any]) {
+        guard let type = obj["type"] as? String else { return }
 
         // The daemon greets every new connection, which is the only reliable
-        // "the link is up" signal URLSessionWebSocketTask gives us. Announce
-        // ourselves once per connection: willing to host, not yet hosting.
+        // "the link is up" signal we get. Announce ourselves once per connection:
+        // willing to host, not yet hosting.
         if !announced, type == "status" || type == "stt_mode" {
             announced = true
             send(["type": "gev_host_listen"])
@@ -314,6 +282,9 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             var payload = obj
             payload["source"] = "fixo_jarvis"
             inject(payload)
+        case "fixo_listen":
+            // Push-to-talk from the globe's own microphone button.
+            AppDelegate.shared?.startListening(seconds: 6)
         case "audio":
             if let wav = obj["data"] as? String { speech.play(base64Wav: wav) }
         default:
@@ -322,11 +293,7 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     }
 
     private func send(_ payload: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8) else { return }
-        socket?.send(.string(json)) { error in
-            if let error = error { NSLog("[GEV] send failed: \(error.localizedDescription)") }
-        }
+        link.send(payload)
     }
 
     /// Called by the page bridge when GEV reports the engine armed.

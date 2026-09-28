@@ -265,6 +265,44 @@ async def voice_endpoint(ws: WebSocket):
         await ipc_server.set_screen_glow(True)
         await ws.send_json({"type": "status", "state": "listening"})
 
+    async def ensure_ear(gate_on_wake: bool) -> Optional[EarLink]:
+        """
+        One ear per connection, created on demand.
+
+        `gate_on_wake` matters: an always-open microphone must not run speech
+        recognition over the whole room, but a client that was just told to
+        listen — push-to-talk, or the globe's own button — has already said
+        "hear me". Gating that on a wake word loses the command it was asked to
+        catch.
+        """
+        nonlocal ear, ear_dead
+        if ear is not None:
+            if ear.gate_stt_on_wake != gate_on_wake:
+                await ear.stop()
+                ear = None
+            else:
+                return ear
+        if ear_dead:
+            return None
+        candidate = EarLink(
+            on_transcript=handle_text,
+            on_wake=_on_wake,
+            gate_stt_on_wake=gate_on_wake,
+        )
+        if await candidate.start():
+            ear = candidate
+            log.info("Native ear open (wake gate=%s).", "on" if gate_on_wake else "off")
+            return ear
+        ear_dead = True
+        await ws.send_json(
+            {
+                "type": "stt_mode",
+                "mode": "webspeech",
+                "reason": "fixo_ear unavailable — transcribe on the client",
+            }
+        )
+        return None
+
     async def handle_text(user_text: str) -> None:
         """
         One utterance in, one answer out.
@@ -317,10 +355,18 @@ async def voice_endpoint(ws: WebSocket):
                 b64 = base64.b64encode(audio_bytes).decode("ascii")
                 await ws.send_json({"type": "audio", "data": b64, "text": sentence})
 
-        response_text = await brain.stream_chat(
-            messages=messages,
-            on_sentence_chunk=lambda s: asyncio.create_task(on_sentence(s)),
-        )
+        try:
+            response_text = await brain.stream_chat(
+                messages=messages,
+                on_sentence_chunk=lambda s: asyncio.create_task(on_sentence(s)),
+            )
+        except Exception as exc:
+            # Silence is the worst possible answer to someone who just spoke.
+            log.warning("Brain unavailable: %s", exc)
+            await _speak("My brain is not reachable at the moment, sir.")
+            await ws.send_json({"type": "status", "state": "idle"})
+            await ipc_server.set_screen_glow(False)
+            return
 
         # Globe commands the model asked for, validated against the
         # contract; anything the engine rejects is spoken as a
@@ -338,20 +384,11 @@ async def voice_endpoint(ws: WebSocket):
             # ── Microphone: raw s16le 16 kHz mono from the native client ─────
             audio = msg.get("bytes")
             if audio:
-                if ear is None and not ear_dead:
-                    ear = EarLink(on_transcript=handle_text, on_wake=_on_wake)
-                    if await ear.start():
-                        log.info("Native ear open for this session.")
-                    else:
-                        ear_dead = True
-                        ear = None
-                        await ws.send_json(
-                            {
-                                "type": "stt_mode",
-                                "mode": "webspeech",
-                                "reason": "fixo_ear unavailable — transcribe on the client",
-                            }
-                        )
+                # Not gated by default: a client that has started streaming has
+                # already decided to be heard. An always-open ear says so with
+                # `fixo_listen {mode: "wake"}` and gets the wake gate instead of
+                # running recognition over the whole room.
+                await ensure_ear(gate_on_wake=False)
                 if ear is not None:
                     await ear.feed(audio)
                 continue
@@ -364,6 +401,21 @@ async def voice_endpoint(ws: WebSocket):
                 # and chip taps. Same handler as the legacy backend, so the
                 # globe protocol exists in exactly one place.
                 if await gev_inbound(ws, data, speak=_speak):
+                    continue
+
+                if msg_type == "fixo_listen":
+                    # The client is asking to be heard. Push-to-talk skips the
+                    # wake gate — the user already said "listen". An always-open
+                    # ear must not run speech recognition over the whole room.
+                    if data.get("off"):
+                        if ear is not None:
+                            await ear.stop()
+                            ear = None
+                        await ws.send_json({"type": "status", "state": "idle"})
+                    else:
+                        mode = data.get("mode") or "wake"
+                        await ensure_ear(gate_on_wake=(mode != "push_to_talk"))
+                        await ws.send_json({"type": "status", "state": "listening"})
                     continue
 
                 if msg_type == "transcript" and data.get("isFinal"):

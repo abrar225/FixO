@@ -94,6 +94,12 @@ class EarLink:
             self.wake = stt.WakeWordDetector()
         except Exception as exc:
             log.info("Wake-word engine unavailable: %s", exc)
+        if self.gate_stt_on_wake and self.wake is None:
+            # Gating on a wake word that cannot be detected would leave the ear
+            # cold forever. Better to listen to everything than to hear nothing.
+            log.warning("Wake gate requested but no wake engine loaded; "
+                        "running with STT always on")
+            self.gate_stt_on_wake = False
         try:
             self.vad = stt.SileroVad()
         except Exception as exc:
@@ -193,6 +199,7 @@ class EarLink:
                     continue
                 self.utterances += 1
                 self._awake_until = 0.0
+                log.info("Heard: %s", text)
                 if self.on_transcript:
                     try:
                         await self.on_transcript(text)

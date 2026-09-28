@@ -3,19 +3,28 @@ import AppKit
 import Foundation
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    /// The globe needs to start FixO listening, and it is not the app's delegate.
+    static weak var shared: AppDelegate?
+
     private var statusItem: NSStatusItem!
     private let glowManager = ScreenGlowManager.shared
     private let audioEngine = NativeAudioEngine()
     private var isGlowActive = false
     private var isAudioActive = false
     private var socketSource: DispatchSourceRead?
+    private var listenDeadline: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
         // Run as accessory app: no Dock icon, never steals window focus
         NSApp.setActivationPolicy(.accessory)
 
         setupStatusBar()
         setupUnixSocketServer()
+
+        // The microphone feeds the same daemon socket as the globe: one
+        // connection, one ear, one transcript stream.
+        audioEngine.onBufferReceived = { pcm in FixoLink.shared.sendAudio(pcm) }
 
         // Link to the daemon at launch and stay hidden until asked to open, so a
         // spoken "god's eye view" lands in a native window instead of mounting a
@@ -24,6 +33,53 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSLog("[FixO Native] Microphone permission: \(NativeAudioEngine.permissionState()).")
         NSLog("[FixO Native] Daemon & Menu Bar controller initialized.")
+    }
+
+    /// Push-to-talk: open the ear for a fixed window, then close it again.
+    /// Called by the globe's microphone button and by the menu.
+    func startListening(seconds: TimeInterval = 6) {
+        guard !isAudioActive else { return }
+        let begin = {
+            // Announce first, then open the tap. Frames start flowing the moment
+            // capture begins, and a frame arriving before this message makes the
+            // daemon build the ear in the wrong mode.
+            FixoLink.shared.send([
+                "type": "fixo_listen",
+                "mode": "push_to_talk",
+                "seconds": seconds,
+            ])
+            do {
+                try self.audioEngine.startCapture()
+                self.isAudioActive = true
+                self.glowManager.activate()
+                NSLog("[FixO Native] Listening for \(Int(seconds))s.")
+                let stop = DispatchWorkItem { self.stopListening() }
+                self.listenDeadline = stop
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: stop)
+            } catch {
+                NSLog("[FixO Native] Cannot open the microphone: \(error)")
+            }
+        }
+        if NativeAudioEngine.permissionState() == "authorized" {
+            begin()
+        } else {
+            NativeAudioEngine.requestPermission { granted in
+                if granted { begin() } else { NSLog("[FixO Native] Microphone denied.") }
+            }
+        }
+    }
+
+    func stopListening() {
+        listenDeadline?.cancel()
+        listenDeadline = nil
+        guard isAudioActive else { return }
+        isAudioActive = false
+        audioEngine.stopCapture()
+        FixoLink.shared.send(["type": "fixo_listen", "off": true])
+        // The glow is shared with the manual toggle: do not put out a glow the
+        // user turned on themselves just because the ear closed.
+        if !isGlowActive { glowManager.deactivate() }
+        NSLog("[FixO Native] Ear closed.")
     }
 
     private func setupStatusBar() {
@@ -41,7 +97,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         glowItem.target = self
         menu.addItem(glowItem)
 
-        let audioItem = NSMenuItem(title: "Toggle CoreAudio Capture", action: #selector(toggleAudio), keyEquivalent: "a")
+        let audioItem = NSMenuItem(title: "Listen for a Command", action: #selector(listenOnce), keyEquivalent: "l")
         audioItem.target = self
         menu.addItem(audioItem)
 
@@ -68,29 +124,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func toggleAudio() {
-        isAudioActive.toggle()
-        guard isAudioActive else {
-            audioEngine.stopCapture()
-            NSLog("[FixO Native] Audio capture stopped.")
-            return
-        }
-        let state = NativeAudioEngine.permissionState()
-        guard state != "authorized" else { startCapture(); return }
-        NativeAudioEngine.requestPermission { granted in
-            NSLog("[FixO Native] Microphone was \(state); granted=\(granted)")
-            if granted { self.startCapture() } else { self.isAudioActive = false }
-        }
-    }
-
-    private func startCapture() {
-        do {
-            try audioEngine.startCapture()
-            NSLog("[FixO Native] Native 16kHz audio capture started.")
-        } catch {
-            NSLog("[FixO Native] Audio capture error: \(error)")
-            isAudioActive = false
-        }
+    @objc private func listenOnce() {
+        if isAudioActive { stopListening() } else { startListening(seconds: 8) }
     }
 
     @objc private func toggleGev() {
@@ -103,8 +138,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
+        stopListening()
         glowManager.deactivate()
-        audioEngine.stopCapture()
         NSApp.terminate(nil)
     }
 
@@ -141,6 +176,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         self.socketSource = source
 
         source.setEventHandler { [weak self] in
+            guard let self = self else { return }
             var clientAddr = sockaddr_un()
             var clientLen = socklen_t(MemoryLayout<sockaddr_un>.size)
             let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
@@ -155,12 +191,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if bytesRead > 0 {
                     let cmd = String(decoding: buffer[0..<bytesRead], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                     DispatchQueue.main.async {
-                        if cmd.contains("activate") || cmd.contains("on") || cmd.contains("wake") {
-                            self?.glowManager.activate()
-                            self?.isGlowActive = true
+                        if cmd.contains("listen") {
+                            // Push-to-talk from the daemon or a script: opens the
+                            // ear for a fixed window rather than leaving it hot.
+                            self.startListening(seconds: 8)
+                        } else if cmd.contains("stop_listen") || cmd.contains("quiet") {
+                            self.stopListening()
+                        } else if cmd.contains("activate") || cmd.contains("on") || cmd.contains("wake") {
+                            self.glowManager.activate()
+                            self.isGlowActive = true
                         } else if cmd.contains("deactivate") || cmd.contains("off") || cmd.contains("sleep") {
-                            self?.glowManager.deactivate()
-                            self?.isGlowActive = false
+                            self.glowManager.deactivate()
+                            self.isGlowActive = false
                         }
                     }
                 }

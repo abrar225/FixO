@@ -164,3 +164,26 @@ def test_speech_onset_is_reported_for_barge_in(stub):
     asyncio.run(ear.feed(b"\x02"))
     assert onset == [1]
     asyncio.run(ear.stop())
+
+
+def test_a_wake_gate_without_a_wake_engine_does_not_go_deaf(monkeypatch):
+    """
+    Gating STT on a wake word that cannot be detected is not caution, it is a
+    microphone that never opens. If the model is missing, listen to everything.
+    """
+    daemon = FakeDaemon()
+    monkeypatch.setattr(ear_link.stt, "ear_supported", lambda: True)
+    monkeypatch.setattr(ear_link.stt, "EarDaemon", lambda **kw: daemon)
+
+    def no_model():
+        raise RuntimeError("no hey_fixo model on disk")
+
+    monkeypatch.setattr(ear_link.stt, "WakeWordDetector", no_model)
+    monkeypatch.setattr(ear_link.stt, "SileroVad", lambda: FakeVad())
+
+    ear = EarLink(gate_stt_on_wake=True)
+    assert asyncio.run(ear.start()) is True
+    assert ear.gate_stt_on_wake is False
+    asyncio.run(ear.feed(b"audio"))
+    assert daemon.fed == [b"audio"], "the ear must stay hot without a wake engine"
+    asyncio.run(ear.stop())
