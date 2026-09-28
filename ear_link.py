@@ -41,6 +41,46 @@ WakeCallback = Callable[[], Awaitable[None]]
 OnsetCallback = Callable[[], Awaitable[None]]
 
 
+class BargeGate:
+    """
+    Decides when speech heard over FixO's own voice means "stop talking".
+
+    One window matters: `grace_s` after playback starts is ignored, because a
+    microphone sitting next to a speaker hears the speaker, and without this
+    FixO interrupts himself mid-sentence.
+
+    There is deliberately no second "sustained speech" stage. The VAD already
+    debounces internally (it needs three consecutive 512-sample frames over
+    threshold before it calls something speech) and reports an onset *once* per
+    episode — it does not repeat while you keep talking. Requiring a second onset
+    here would mean barge-in could never fire at all.
+
+    Once it returns True it stays quiet until the next playback starts, so a
+    single utterance cannot flood the client with stop commands.
+    """
+
+    def __init__(self, grace_s: float = 0.4, clock=time.monotonic) -> None:
+        self.grace_s = grace_s
+        self._clock = clock
+        self.playing = False
+        self._since = 0.0
+
+    def note_playback_start(self) -> None:
+        self.playing = True
+        self._since = self._clock()
+
+    def note_playback_stop(self) -> None:
+        self.playing = False
+
+    def note_onset(self) -> bool:
+        if not self.playing:
+            return False
+        if self._clock() - self._since < self.grace_s:
+            return False
+        self.playing = False
+        return True
+
+
 class EarLink:
     """One streaming microphone session."""
 

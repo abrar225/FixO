@@ -187,3 +187,70 @@ def test_a_wake_gate_without_a_wake_engine_does_not_go_deaf(monkeypatch):
     asyncio.run(ear.feed(b"audio"))
     assert daemon.fed == [b"audio"], "the ear must stay hot without a wake engine"
     asyncio.run(ear.stop())
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
+def test_fixo_does_not_interrupt_himself():
+    """
+    A microphone next to a speaker hears the speaker. The grace window is what
+    keeps FixO's own voice from cutting him off.
+    """
+    from ear_link import BargeGate
+
+    clock = Clock()
+    gate = BargeGate(grace_s=0.4, clock=clock)
+    gate.note_playback_start()
+
+    clock.advance(0.1)
+    assert gate.note_onset() is False, "echo inside the grace window"
+
+    clock.advance(0.5)
+    assert gate.note_onset() is True, "speech after the grace window interrupts"
+
+
+def test_one_utterance_interrupts_once():
+    """
+    The VAD reports an onset per speech episode, not per frame. Repeating the
+    interrupt for every frame would spam the client while it is already stopping.
+    """
+    from ear_link import BargeGate
+
+    clock = Clock()
+    gate = BargeGate(grace_s=0.4, clock=clock)
+    gate.note_playback_start()
+    clock.advance(1.0)
+    assert gate.note_onset() is True
+    assert gate.note_onset() is False, "already barged in"
+
+
+def test_the_gate_is_quiet_when_nothing_is_playing():
+    from ear_link import BargeGate
+
+    gate = BargeGate(clock=Clock())
+    for _ in range(5):
+        assert gate.note_onset() is False
+
+
+def test_a_new_utterance_gets_its_own_grace_window():
+    from ear_link import BargeGate
+
+    clock = Clock()
+    gate = BargeGate(grace_s=0.4, clock=clock)
+    gate.note_playback_start()
+    clock.advance(10)
+    gate.note_playback_stop()
+    assert gate.note_onset() is False, "stopped playback cannot be barged into"
+
+    gate.note_playback_start()
+    clock.advance(0.1)
+    assert gate.note_onset() is False, "and the next sentence gets its own grace"

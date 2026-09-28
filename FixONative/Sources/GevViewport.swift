@@ -35,14 +35,40 @@ private let bridgeScript = """
 /// The browser tab has an AudioContext; a native window has to play its own
 /// speech or FixO answers commands in silence. The daemon sends whole WAV files,
 /// which AVAudioPlayer takes directly.
-final class SpeechPlayer {
+///
+/// It also reports whether sound is actually coming out of the machine, because
+/// barge-in has to know the difference between you interrupting FixO and FixO
+/// interrupting itself through its own speakers.
+final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
+    private let onState: (Bool) -> Void
+
+    init(onState: @escaping (Bool) -> Void) {
+        self.onState = onState
+    }
 
     func play(base64Wav: String) {
         guard let data = Data(base64Encoded: base64Wav),
               let made = try? AVAudioPlayer(data: data) else { return }
+        player?.stop()          // superseded; its delegate callback is ignored
+        made.delegate = self
         player = made
-        made.play()
+        if made.play() { onState(true) }
+    }
+
+    func stop() {
+        guard let current = player else { return }
+        player = nil
+        current.stop()
+        onState(false)
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        // Only the player still current may clear the state; a stopped-but-not-yet
+        // released one would otherwise report false after the next sentence began.
+        guard player === self.player else { return }
+        self.player = nil
+        onState(false)
     }
 }
 
@@ -58,7 +84,9 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     private var chips: [[String: Any]] = []
     private var chipBar: NSView?
     private var chipStack: NSStackView?
-    private let speech = SpeechPlayer()
+    private let speech = SpeechPlayer(onState: { playing in
+        FixoLink.shared.send(["type": "playback_state", "playing": playing])
+    })
     private let link = FixoLink.shared
 
     private override init() {
@@ -294,6 +322,9 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             inject(payload)
         case "audio":
             if let wav = obj["data"] as? String { speech.play(base64Wav: wav) }
+        case "barge_in":
+            // The daemon heard you over the top of FixO's own voice.
+            speech.stop()
         default:
             break
         }

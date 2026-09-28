@@ -817,6 +817,10 @@ classDiagram
   ```json
   { "type": "stt_mode", "mode": "native", "reason": "Native Ear daemon active" }
   ```
+- **Barge-In Interrupt** (also sent **server -> client**, meaning "stop playing, the user is talking": the client stops its own playback and reports `playback_state: false`. Same frame name in both directions, as `server.py` has always done):
+  ```json
+  { "type": "barge_in" }
+  ```
 - **God's Eye View Command** (server -> host; `action`/`args` come straight from `config/gev_contract.json`, validated by `gev_bridge` before they are ever sent):
   ```json
   { "type": "gev_command", "id": "cmd_1790538293749_89d840", "action": "fly_to_location", "args": { "query": "Tokyo" } }

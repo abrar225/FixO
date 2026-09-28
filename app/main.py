@@ -30,7 +30,7 @@ from app.db.connection import get_connection
 from app.audio.tts_worker import synthesize_speech
 from app.tools.terminal import HeadlessTerminalSession
 from app.tools.applescript import safe_osascript
-from ear_link import EarLink
+from ear_link import BargeGate, EarLink
 from gev_bridge import (
     handle_inbound as gev_inbound,
     run_tags as gev_run_tags,
@@ -44,6 +44,11 @@ from gev_bridge import (
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 log = logging.getLogger("fixo.native")
+
+# Interrupting FixO by talking over him. The grace window exists because a
+# microphone next to a speaker hears the speaker: without it FixO interrupts
+# himself mid-sentence. Same knob and default as the legacy backend.
+BARGE_GRACE_S = float(os.getenv("FIXO_BARGE_GRACE_S", "0.4"))
 
 # Native IPC Socket Path
 IPC_SOCKET_PATH = settings.native_ipc_socket
@@ -240,6 +245,7 @@ async def voice_endpoint(ws: WebSocket):
 
     ear = None          # EarLink, built on the first microphone frame
     ear_dead = False    # do not retry a failing subprocess on every 100 ms frame
+    barge_gate = BargeGate(grace_s=BARGE_GRACE_S)
 
     async def _speak(text: str) -> None:
         # On screen immediately, then spoken when synthesis lands: a correction
@@ -265,6 +271,13 @@ async def voice_endpoint(ws: WebSocket):
         await ipc_server.set_screen_glow(True)
         await ws.send_json({"type": "status", "state": "listening"})
 
+    async def _on_speech_onset() -> None:
+        """Cut FixO off when the user talks over him. See BargeGate."""
+        if not barge_gate.note_onset():
+            return
+        await ws.send_json({"type": "barge_in"})
+        log.info("Barge-in: user spoke over FixO; playback stopped.")
+
     async def ensure_ear(gate_on_wake: bool) -> Optional[EarLink]:
         """
         One ear per connection, created on demand.
@@ -287,6 +300,7 @@ async def voice_endpoint(ws: WebSocket):
         candidate = EarLink(
             on_transcript=handle_text,
             on_wake=_on_wake,
+            on_speech_onset=_on_speech_onset,
             gate_stt_on_wake=gate_on_wake,
         )
         if await candidate.start():
@@ -420,6 +434,14 @@ async def voice_endpoint(ws: WebSocket):
 
                 if msg_type == "transcript" and data.get("isFinal"):
                     await handle_text(data.get("text", ""))
+
+                elif msg_type == "playback_state":
+                    # The client is the only thing that knows whether sound is
+                    # actually leaving the machine. Barge-in depends on it.
+                    if data.get("playing"):
+                        barge_gate.note_playback_start()
+                    else:
+                        barge_gate.note_playback_stop()
 
                 elif msg_type == "sleep":
                     await ipc_server.set_screen_glow(False)
