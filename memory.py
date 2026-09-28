@@ -120,21 +120,42 @@ def _sanitize_fts_query(query: str) -> str:
     return " OR ".join(words[:5])
 
 
+# Recency is worth a full point at the moment of saving and fades to nothing
+# after a month. Linear, because SQLite has no exp() unless the math extension
+# is compiled in, and this must be decided in the query.
+RECENCY_WINDOW_S = 30 * 24 * 3600.0
+# Importance is 1-10 in the schema; scaled to a point so it nudges rather than
+# dominates a real topical match.
+IMPORTANCE_WEIGHT = 0.1
+
+
 def recall(query: str, limit: int = 5) -> list[dict]:
-    """Search memories by relevance. Returns most relevant matches."""
+    """
+    Search memories by relevance, with weight for what matters and what is new.
+
+    Ordering by BM25 rank alone buries a memory saved ten seconds ago under
+    twenty older ones that match the same words equally well — and because the
+    ranking is a tie, the database returns them oldest-first, so the new one is
+    not merely ranked low, it never reaches the caller at all. Being told
+    something is itself a reason to surface it, so relevance, stored importance
+    and recency are combined *inside* the query, before the limit is applied.
+    """
     fts_query = _sanitize_fts_query(query)
     if not fts_query:
         return []
     conn = _get_db()
+    now = time.time()
     try:
         results = conn.execute("""
-            SELECT m.id, m.type, m.content, m.importance, m.created_at, m.access_count
+            SELECT m.id, m.type, m.content, m.importance, m.created_at, m.access_count,
+                   (-f.rank + m.importance * ?
+                    + MAX(0.0, 1.0 - (? - m.created_at) / ?)) AS score
             FROM memory_fts f
             JOIN memories m ON f.rowid = m.id
             WHERE memory_fts MATCH ?
-            ORDER BY rank
+            ORDER BY score DESC
             LIMIT ?
-        """, (fts_query, limit)).fetchall()
+        """, (IMPORTANCE_WEIGHT, now, RECENCY_WINDOW_S, fts_query, limit)).fetchall()
     except Exception:
         results = []
 
