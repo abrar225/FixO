@@ -766,7 +766,7 @@ def test_a_command_drives_the_registered_host():
     assert ok, error
     assert reached == [host]
     assert frame["type"] == "gev_command"
-    assert speaker.sent == []
+    assert not [f for f in speaker.sent if f["type"] == "gev_command"]
 
 
 def test_without_a_host_the_speaker_is_still_tried():
@@ -999,4 +999,45 @@ def test_recommendations_reach_every_surface_that_can_show_chips():
     assert any(f.get("type") == "gev_suggestions" for f in native.sent), (
         "the window showing the globe needs the chips, not just the tab that asked"
     )
+    gev_state.__init__()
+
+
+
+def test_a_command_refreshes_the_chips_it_just_changed():
+    """
+    Turning the satellites on should take "Show the satellites" off the menu and
+    put something else in its place, without asking the engine again — the state
+    cache already knows what the command did.
+    """
+    speaker, host = FakeWS(), FakeWS()
+    hosts.claim(host)
+
+    async def drive(action, args, result):
+        task = asyncio.create_task(GevBridge().send(speaker, action, args))
+        cmd = None
+        for _ in range(500):
+            cmd = next((f for f in host.sent if f.get("type") == "gev_command"), None)
+            if cmd:
+                break
+            await asyncio.sleep(0.002)
+        assert cmd, f"{action} never reached the host"
+        host.sent.clear()
+        resolve_result({"id": cmd["id"], "ok": True, "result": result})
+        ok, _, error = await task
+        assert ok, error
+        for _ in range(500):
+            if any(f.get("type") == "gev_suggestions" for f in host.sent):
+                break
+            await asyncio.sleep(0.002)
+        return [f for f in host.sent if f.get("type") == "gev_suggestions"]
+
+    frames = asyncio.run(
+        drive("set_layer_visibility", {"layerId": "satellites", "enabled": True},
+              {"layerId": "satellites", "enabled": True})
+    )
+    assert frames, "the chips are re-offered once the globe has changed"
+    items = frames[0]["suggestions"]
+    labels = [i["label"] for i in items]
+    assert "Show the satellites" not in labels, labels
+    assert "When is the next station pass?" in labels, labels
     gev_state.__init__()

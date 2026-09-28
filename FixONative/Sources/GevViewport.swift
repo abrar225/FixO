@@ -11,6 +11,7 @@
 // GEV needs no second patch for either host.
 
 import AppKit
+import AVFoundation
 import WebKit
 
 private let bridgeScript = """
@@ -31,6 +32,20 @@ private let bridgeScript = """
 })();
 """
 
+/// The browser tab has an AudioContext; a native window has to play its own
+/// speech or FixO answers commands in silence. The daemon sends whole WAV files,
+/// which AVAudioPlayer takes directly.
+final class SpeechPlayer {
+    private var player: AVAudioPlayer?
+
+    func play(base64Wav: String) {
+        guard let data = Data(base64Encoded: base64Wav),
+              let made = try? AVAudioPlayer(data: data) else { return }
+        player = made
+        made.play()
+    }
+}
+
 final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
     static let shared = GevViewport()
 
@@ -42,6 +57,10 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     private var showing = false
     private var pageReady = false
     private var announced = false
+    private var chips: [[String: Any]] = []
+    private var chipBar: NSView?
+    private var chipStack: NSStackView?
+    private let speech = SpeechPlayer()
 
     private override init() {
         let env = ProcessInfo.processInfo.environment
@@ -118,9 +137,86 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         made.isReleasedWhenClosed = false
         made.center()
         made.delegate = self
-        made.contentView = web
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
+        web.frame = container.bounds
+        web.autoresizingMask = [.width, .height]
+        container.addSubview(web)
+        made.contentView = container
+        buildChipBar(in: container)
         window = made
         return made
+    }
+
+    /// Recommended commands, floating over the bottom of the globe. The daemon
+    /// only offers commands the engine can actually execute, so a chip is never
+    /// a lie — and it is the fastest way to teach someone what the globe does.
+    private func buildChipBar(in parent: NSView) {
+        let bar = NSVisualEffectView()
+        bar.material = .hudWindow
+        bar.state = .active
+        bar.blendingMode = .withinWindow
+        bar.wantsLayer = true
+        bar.layer?.cornerRadius = 16
+        bar.layer?.masksToBounds = true
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.isHidden = true
+
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.spacing = 8
+        stack.alignment = .centerY
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let caption = NSTextField(labelWithString: "TRY SAYING")
+        caption.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        caption.textColor = .secondaryLabelColor
+        bar.addSubview(caption)
+        bar.addSubview(stack)
+
+        parent.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
+            bar.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -20),
+            caption.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 14),
+            caption.centerYAnchor.constraint(equalTo: stack.centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: caption.trailingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: bar.topAnchor, constant: 9),
+            bar.bottomAnchor.constraint(equalTo: stack.bottomAnchor, constant: -9),
+        ])
+        chipBar = bar
+        chipStack = stack
+        renderChips()  // the daemon may have offered some before this window existed
+    }
+
+    private func renderChips() {
+        chipStack?.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for (index, chip) in chips.enumerated() {
+            let title = chip["label"] as? String ?? chip["action"] as? String ?? "Command"
+            let button = NSButton(title: title, target: self, action: #selector(chipTapped(_:)))
+            button.bezelStyle = .inline
+            button.tag = index
+            button.toolTip = "\(chip["action"] as? String ?? "")"
+            chipStack?.addArrangedSubview(button)
+        }
+        chipBar?.isHidden = chips.isEmpty
+        if !chips.isEmpty {
+            let names = chips.compactMap { $0["label"] as? String }
+            // attached=false would mean the bar was built but never joined a
+            // live window — i.e. chips nobody can see.
+            NSLog("[GEV] chips: \(names.joined(separator: " | ")) attached=\(chipBar?.window != nil)")
+        }
+    }
+
+    @objc private func chipTapped(_ sender: NSButton) {
+        guard chips.indices.contains(sender.tag) else { return }
+        let chip = chips[sender.tag]
+        send([
+            "type": "gev_invoke",
+            "action": chip["action"] as? String ?? "",
+            "args": chip["args"] as? [String: Any] ?? [:],
+        ])
+        sender.isEnabled = false
+        sender.alphaValue = 0.35
     }
 
     var isVisible: Bool { showing }
@@ -140,6 +236,7 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
 
     func retire() {
         showing = false
+        chipBar?.isHidden = true
         if pageReady { inject(["source": "fixo_jarvis", "type": "gev_pause"]) }
         window?.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
@@ -212,9 +309,13 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             guard ((obj["host"] as? String) ?? "self") == "self" else { return }
             if (obj["mode"] as? String) == "core" { retire() } else { present() }
         case "gev_suggestions":
+            chips = (obj["suggestions"] as? [[String: Any]]) ?? []
+            renderChips()
             var payload = obj
             payload["source"] = "fixo_jarvis"
             inject(payload)
+        case "audio":
+            if let wav = obj["data"] as? String { speech.play(base64Wav: wav) }
         default:
             break
         }

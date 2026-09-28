@@ -800,6 +800,10 @@ class GevBridge:
             return False, None, str(exc)
 
         gev_state.note_result(action, result)
+        if action != "get_current_view_state":
+            # The globe just changed, so the list of sensible next moves changed
+            # with it. Built from the cache: no extra round trip, no waiting.
+            await self.push_suggestions(ws, gev_state.snapshot())
         return True, result, ""
 
     async def dispatch(self, ws, action: str, target: str) -> tuple[bool, str]:
@@ -905,6 +909,23 @@ class GevBridge:
             return result
         return None
 
+    async def push_suggestions(self, ws, state: Optional[dict], limit: int = 5) -> list[dict]:
+        """Offer the next commands to every surface that can show chips."""
+        items = self.suggest(state, limit)
+        payload = {
+            "type": "gev_suggestions",
+            "suggestions": items,
+            "camera": (state or {}).get("camera"),
+            "tracked": (state or {}).get("tracked"),
+        }
+        candidates = [ws, hosts.active(), *hosts.listeners(), *hosts.others(ws)]
+        for sink in _dedupe([c for c in candidates if c is not None]):
+            try:
+                await sink.send_json(payload)
+            except Exception:
+                continue
+        return items
+
     async def announce_entry(self, ws, speak=None, limit: int = 5) -> list[dict]:
         """
         The moment a viewport becomes real: read its state, push the executable
@@ -916,18 +937,7 @@ class GevBridge:
         state request, so this cannot run when the command is spoken.
         """
         state = await self.view_state(ws)
-        items = self.suggest(state, limit)
-        payload = {
-            "type": "gev_suggestions",
-            "suggestions": items,
-            "camera": (state or {}).get("camera"),
-            "tracked": (state or {}).get("tracked"),
-        }
-        for sink in _dedupe([ws, *hosts.listeners(), *hosts.others(ws)]):
-            try:
-                await sink.send_json(payload)
-            except Exception:
-                continue
+        items = await self.push_suggestions(ws, state, limit)
         if items and speak:
             await speak(f"The globe is up, sir. Try “{items[0]['label']}.”")
         return items

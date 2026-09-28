@@ -211,6 +211,33 @@ looking without asking, and a failed command never dirties the cache.
 
 ---
 
+## What to say next
+
+Entering the globe should tell you what to do with it. `GevBridge.suggest()` is
+deterministic — no LLM, no extra round trip — and reads the state the engine
+itself reported: camera altitude, enabled layers, tracked entity, optics style.
+Every candidate is re-validated against the contract before it is offered,
+because a suggestion the engine cannot execute is worse than none: it teaches the
+user that FixO lies.
+
+The rules are state-aware, so the menu is never a fixed list. With the satellites
+layer on, "Show the satellites" disappears and "When is the next station pass?"
+takes its place; below ~12 km you are offered the photoreal city model and a pin;
+while tracking something, the cockpit, the zoom and the release come first.
+
+**When they are pushed** — `announce_entry` on `gev_ready` (the only moment a host
+is guaranteed to exist), and `push_suggestions` after every command that changes
+the globe, built from the state cache rather than by asking again.
+
+**Where they appear** — as chips on every surface that can show them: the browser
+tab's `.gev-chip` bar, and a floating bar over the bottom of the native window.
+Tapping one sends `gev_invoke`, which the bridge routes to the host like any other
+command. One of them is also spoken: *"The globe is up, sir. Try “Show the
+satellites.”"* Speech goes to the session that armed the viewport, which is why the
+native window plays its own audio instead of assuming a browser is listening.
+
+---
+
 ## Runtime shape
 
 - **The dev server is mandatory.** Provider keys are brokered by Vite
@@ -221,11 +248,9 @@ looking without asking, and a failed command never dirties the cache.
   commit, screenshot, or paste it. Rotate at the provider if exposed.
 - **`OPENAI_API_KEY` must stay unset.** It arms GEV's own realtime microphone, which
   would compete with FixO for the ear. FixO is the only listener and the only voice.
-- **Recommended commands** (`gev.suggest()`) are generated from live
-  `get_current_view_state` — camera altitude, enabled layers, tracked entity, style —
-  and each candidate is re-validated against the contract before it is offered. A
-  suggestion the engine cannot execute is worse than none, because it teaches the
-  user that FixO lies.
+- **Recommended commands** are pushed to every surface that can show them the
+  moment a viewport arms itself, and again after every command that changes the
+  globe. See *What to say next*.
 
 ---
 
