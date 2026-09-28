@@ -16,7 +16,7 @@ generator, and a bridge. Everything else is upstream.
 ```
 spike/gods-eye-view/            third-party app — git-ignored, reproduced by bootstrap
 patches/gev-pin.txt             the exact upstream SHA we run
-patches/gev-tactical-bridge.patch   our 90-line postMessage bridge + CSP relaxation
+patches/gev-tactical-bridge.patch   our postMessage bridge, ear handover + CSP relaxation
 patches/files/                  local scratch backup — git-ignored, re-derivable
 scripts/gev-bootstrap.sh        clone @ SHA + apply patch + npm ci + regenerate contract
 scripts/extract_gev_contract.mjs    reads GEV's real schema -> config/gev_contract.json
@@ -37,7 +37,7 @@ Set up from a fresh clone:
 
 ## Why a patch file and not a fork or a submodule
 
-The bridge is ~90 lines in `src/main.js`. Forking means permanently owning a
+The bridge is ~140 lines in `src/main.js`. Forking means permanently owning a
 7,800-line `vite.config.js` and 100k lines of app. A submodule pins a commit but
 still leaves the patch as untracked work on someone's laptop — which is exactly the
 state this repo was in. So the checkout stays ignored and **the patch is the tracked
@@ -84,6 +84,7 @@ why the browser iframe and the native `WKWebView` both work without GEV changing
 | `gev_response` | `id`, `ok`, `result` \| `error` | one command answered |
 | `gev_telemetry` | `camera{lat,lon,altitude,heading,pitch}`, `tracked` | `viewer.camera.changed` |
 | `gev_tracked_change` | `tracked` | `trackedEntityChanged` |
+| `fixo_listen` | `mode`, `seconds`, `off` | the on-globe ear button was pressed |
 
 Server side, `gev_bridge.py` sends `{"type":"gev_command","id":...}` over `/ws/voice`
 and parks an `asyncio.Future` keyed by that id; the host resolves it by sending
@@ -202,6 +203,14 @@ open/close-app rules that share its vocabulary. Without the gate, hoisting would
 "book a flight to Dubai" into a layer toggle; with it, `close the satellites` hides a
 layer instead of quitting an app called *Satellites*, and `track that flight BAW123`
 locks a callsign instead of searching for airfares.
+
+**FixO owns the ear.** GEV ships its own microphone button, and it dials
+OpenAI Realtime — a second speech model with its own transcript stream and its own
+tool calls, on a key we deliberately never set. Two brains listening to one room is
+not a feature. The patch hides that control and installs `#fixo-ear-button` in its
+place, which posts `fixo_listen` outward: in the native window it opens FixO's
+microphone for eight seconds, in the browser tab it wakes the recognizer that is
+already running. Either way the words arrive at the same ear as everything else.
 
 **State without a round-trip.** GEV already pushes `gev_telemetry` /
 `gev_tracked_change`; `GevStateCache` reduces those into one line ("camera over

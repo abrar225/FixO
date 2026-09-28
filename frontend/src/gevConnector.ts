@@ -26,6 +26,7 @@ export interface GevConnectorOptions {
   onTelemetry?: (telemetry: GevTelemetry) => void;
   onTrackedChange?: (tracked: { id: string; name?: string } | null) => void;
   onReady?: () => void;
+  onListen?: (listening: boolean) => void;
   onModeChange?: (mode: ViewportMode) => void;
   gevUrl?: string;
 }
@@ -110,6 +111,11 @@ class GevConnector {
       if (this.options.onTrackedChange) {
         this.options.onTrackedChange(data.tracked);
       }
+    } else if (data.type === "fixo_listen") {
+      // The globe's ear button. The tab cannot hand its own microphone to the
+      // daemon as PCM, but "listen now" is exactly what waking the always-on
+      // recognizer does.
+      if (this.options.onListen) this.options.onListen(!data.off);
     } else if (data.type === "gev_response") {
       const pending = this.pendingCommands.get(data.id);
       if (pending) {

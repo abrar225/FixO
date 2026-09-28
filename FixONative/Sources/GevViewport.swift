@@ -93,6 +93,16 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         switch body["type"] as? String {
         case "gev_ready":
             notePageReady()
+        case "fixo_listen":
+            // The globe's ear button. Handled here rather than forwarded: the
+            // microphone belongs to this process, and the daemon learns about it
+            // from startListening's own frame, which carries the push-to-talk
+            // mode the ear needs.
+            if (body["off"] as? Bool) == true {
+                AppDelegate.shared?.stopListening()
+            } else {
+                AppDelegate.shared?.startListening(seconds: (body["seconds"] as? Double) ?? 8)
+            }
         case "gev_response":
             // The globe answers with gev_response; the daemon awaits gev_result.
             var frame: [String: Any] = [
@@ -282,9 +292,6 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             var payload = obj
             payload["source"] = "fixo_jarvis"
             inject(payload)
-        case "fixo_listen":
-            // Push-to-talk from the globe's own microphone button.
-            AppDelegate.shared?.startListening(seconds: 6)
         case "audio":
             if let wav = obj["data"] as? String { speech.play(base64Wav: wav) }
         default:

@@ -651,6 +651,11 @@ gevConnector.init("gev-viewport-container", {
     }
     socket.send({ type: "gev_tracked_change", tracked: tracked ?? null });
   },
+  onListen: (listening) => {
+    // The globe's ear button. This tab already carries an always-on recognizer
+    // waiting for a wake word; pressing the button means "skip the wait".
+    if (listening) voiceInput.setSleeping(false);
+  },
   onReady: () => {
     console.log("[J.A.R.V.I.S.] God's Eye View planetary engine synchronized.");
     // Asks the server to pull one authoritative snapshot (style, layers, counts);

@@ -1,5 +1,5 @@
 diff --git a/src/main.js b/src/main.js
-index 84fbf12..787f9d0 100644
+index 84fbf12..afc677b 100644
 --- a/src/main.js
 +++ b/src/main.js
 @@ -19,6 +19,7 @@ import { LAYER_STATE_REGISTRY } from './data/layerState.js';
@@ -10,7 +10,7 @@ index 84fbf12..787f9d0 100644
  import { MapStackController } from './mapStackController.js';
  import { initAnnotations } from './annotations/index.js';
  import { initLogoGaze } from './logoGaze.js';
-@@ -328,6 +329,95 @@ async function init() {
+@@ -328,6 +329,144 @@ async function init() {
      };
      window.__godsEyeView.voiceCommands = initGevVoiceCommands({ viewer, styleManager, dataManager, sceneDirector, annotations });
  
@@ -103,6 +103,55 @@ index 84fbf12..787f9d0 100644
 +      source: 'gods_eye_view',
 +      type: 'gev_ready',
 +    }, '*');
++
++    // ─────────────────────────────────────────────────────────────────────────
++    // FixO owns the ear.
++    //
++    // GEV's own microphone dials OpenAI Realtime: a second speech model with its
++    // own transcript stream and its own tool calls, on a key FixO deliberately
++    // never sets. Two brains listening to the same room is not a feature. The
++    // button is retired and replaced with one that asks FixO to listen.
++    const installFixoEar = (attempt = 0) => {
++      const gevMic = document.getElementById('gev-voice-button')?.closest('#gev-voice-control');
++      if (!gevMic) {
++        // The control is built during voice init, which is not synchronous with
++        // this block. Retry briefly rather than assume an ordering.
++        if (attempt < 20) window.setTimeout(() => installFixoEar(attempt + 1), 250);
++        return;
++      }
++      if (document.getElementById('fixo-ear-button')) return;
++      gevMic.style.display = 'none';
++
++      const button = document.createElement('button');
++      button.id = 'fixo-ear-button';
++      button.type = 'button';
++      button.textContent = '🎙 FIXO';
++      button.title = 'Ask FixO about this globe';
++      button.setAttribute('aria-label', 'Speak to FixO');
++      button.style.cssText = [
++        'position:fixed', 'right:18px', 'bottom:18px', 'z-index:9999',
++        'padding:10px 16px', 'border-radius:999px', 'cursor:pointer',
++        'background:rgba(6,20,27,0.9)', 'color:#7ee7ff',
++        'border:1px solid rgba(126,231,255,0.45)',
++        'font:600 12px/1 "IBM Plex Mono", monospace',
++        'letter-spacing:0.12em',
++      ].join(';');
++
++      let open = false;
++      button.addEventListener('click', () => {
++        open = !open;
++        button.textContent = open ? '● LISTENING' : '🎙 FIXO';
++        window.parent?.postMessage({
++          source: 'gods_eye_view',
++          type: 'fixo_listen',
++          mode: 'push_to_talk',
++          off: !open,
++          seconds: open ? 8 : 0,
++        }, '*');
++      });
++      (gevMic.parentElement || document.body).appendChild(button);
++    };
++    installFixoEar();
    } catch (error) {
      console.error("God's Eye View initialization failed:", error);
      loaderStatus.textContent = `Error: ${describeError(error)}`;
