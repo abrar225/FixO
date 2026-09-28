@@ -22,7 +22,9 @@ scripts/gev-bootstrap.sh        clone @ SHA + apply patch + npm ci + regenerate 
 scripts/extract_gev_contract.mjs    reads GEV's real schema -> config/gev_contract.json
 config/gev_contract.json        generated: 28 actions, args, enums, bounds. DO NOT HAND-EDIT
 gev_bridge.py                   FixO's side: build, validate, send, await, suggest
-FixONative/Sources/GevViewport.swift   native WKWebView host: window, bridge shim, WS link
+FixONative/Sources/FixoLink.swift      the app's one daemon socket (globe + microphone)
+FixONative/Sources/GevViewport.swift   native WKWebView host: window, bridge shim, chips
+FixONative/Info.plist                  bundle identity, so macOS will grant the microphone
 GEV.md                          this file
 ```
 
