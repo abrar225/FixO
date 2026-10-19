@@ -1255,3 +1255,75 @@ def test_a_chip_reports_back_to_the_surface_that_offered_it():
         assert echo, f"no result echoed to a surface: {ws.sent}"
         assert echo["ok"] is True and echo["action"] == "zoom_to_globe"
     gev_state.__init__()
+
+
+def test_in_bracket_gev_tags_and_space_separated_args_extract_and_validate():
+    """
+    Issue #3: gpt-oss-120b emitted `[ACTION:FLY_TO_LOCATION query="Tokyo"]`,
+    `[ACTION:FRAME_OVERHEAD target=satellites radiusKm=500]`, and
+    `[ ACTION:FLY_TO_LOCATION query "Mount Everest" ]`. All must extract,
+    build, validate, and strip cleanly.
+    """
+    from gev_bridge import strip_tags
+
+    t1 = '[ACTION:FLY_TO_LOCATION query="Tokyo"] Set course for Tokyo, sir.'
+    assert extract_tags(t1) == [("fly_to_location", 'query="Tokyo"')]
+    assert strip_tags(t1) == "Set course for Tokyo, sir."
+    act1, args1, _ = build(*extract_tags(t1)[0])
+    assert act1 == "fly_to_location" and args1 == {"query": "Tokyo"}
+
+    t2 = "[ACTION:FRAME_OVERHEAD target=satellites radiusKm=500]"
+    assert extract_tags(t2) == [("frame_overhead", "target=satellites radiusKm=500")]
+    act2, args2, _ = build(*extract_tags(t2)[0])
+    assert act2 == "frame_overhead" and args2 == {"target": "satellites", "radiusKm": 500}
+
+    t3 = '[ ACTION:FLY_TO_LOCATION query "Mount Everest" ]'
+    assert extract_tags(t3) == [("fly_to_location", 'query "Mount Everest"')]
+    act3, args3, _ = build(*extract_tags(t3)[0])
+    assert act3 == "fly_to_location" and args3 == {"query": "Mount Everest"}
+
+
+def test_analyst_query_satellite_objects_redirect_to_frame_overhead():
+    """
+    Issue #4: `analyst_query` only supports client-side layers (flights, military,
+    ships, fires, earthquakes). When a model emits `analyst_query` with
+    `layers=[{"id":"satellites"}] scope={"auto":true}`, `build()` unwraps the dict
+    and redirects satellite-only queries to `frame_overhead(target="satellites")`.
+    """
+    act, args, note = build(
+        "analyst_query", 'layers=[{"id":"satellites"}] scope={"auto":true}'
+    )
+    assert act == "frame_overhead"
+    assert args == {"target": "satellites"}
+    assert note and "satellites" in note
+
+    # Non-satellite dict layers unwrap to strings and normalize `scope={"auto":true}`
+    act2, args2, _ = build(
+        "analyst_query", 'layers=[{"id":"flights"}] scope={"auto":true}'
+    )
+    assert act2 == "analyst_query"
+    assert args2 == {"layers": ["flights"], "scope": {"kind": "view"}}
+
+
+def test_select_nearest_aircraft_injects_camera_coordinates_on_send_and_suggest():
+    """
+    Issue #5: GEV rejects `select_nearest_aircraft` when neither `locationId`,
+    `locationQuery`, nor `latitude`/`longitude` is supplied. When the viewport
+    has camera coordinates (or a prior `fly_to_location`), `suggest()` and `send()`
+    inject them automatically.
+    """
+    state = {
+        "camera": {"latitude": 35.68, "longitude": 139.65, "heightM": 25000},
+        "layers": [{"id": "flights", "enabled": True}],
+        "tracked": None,
+        "style": "normal",
+    }
+    chips = GevBridge().suggest(state, limit=10)
+    nearest = next((c for c in chips if c["action"] == "select_nearest_aircraft"), None)
+    assert nearest is not None
+    assert nearest["args"]["latitude"] == 35.68
+    assert nearest["args"]["longitude"] == 139.65
+
+    hit = fast_intent("Frame the traffic overhead")
+    assert hit == {"action": "frame_overhead", "target": "target=flights"}
+

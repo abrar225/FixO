@@ -12,6 +12,7 @@ so JARVIS gets smarter over time.
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -180,6 +181,17 @@ def get_recent_memories(limit: int = 10) -> list[dict]:
     return [dict(r) for r in results]
 
 
+def memories_of_type(mem_type: str, limit: int = 3) -> list[dict]:
+    """Newest memories of one type. Used to recall research the voice already did."""
+    conn = _get_db()
+    results = conn.execute(
+        "SELECT * FROM memories WHERE type = ? ORDER BY created_at DESC LIMIT ?",
+        (mem_type, int(limit)),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in results]
+
+
 def get_important_memories(limit: int = 10) -> list[dict]:
     """Get highest importance memories."""
     conn = _get_db()
@@ -218,20 +230,25 @@ def create_task(title: str, description: str = "", priority: str = "medium",
 
 def get_open_tasks(project: str = None) -> list[dict]:
     """Get all open/in-progress tasks, optionally filtered by project."""
-    conn = _get_db()
-    if project:
-        results = conn.execute(
-            "SELECT * FROM tasks WHERE status IN ('open','in_progress') AND project LIKE ? ORDER BY "
-            "CASE priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, due_date",
-            (f"%{project}%",)
-        ).fetchall()
-    else:
-        results = conn.execute(
-            "SELECT * FROM tasks WHERE status IN ('open','in_progress') ORDER BY "
-            "CASE priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, due_date"
-        ).fetchall()
-    conn.close()
-    return [dict(r) for r in results]
+    for attempt in range(2):
+        try:
+            conn = _get_db()
+            if project:
+                results = conn.execute(
+                    "SELECT * FROM tasks WHERE status IN ('open','in_progress') AND project LIKE ? ORDER BY "
+                    "CASE priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, due_date",
+                    (f"%{project}%",)
+                ).fetchall()
+            else:
+                results = conn.execute(
+                    "SELECT * FROM tasks WHERE status IN ('open','in_progress') ORDER BY "
+                    "CASE priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, due_date"
+                ).fetchall()
+            conn.close()
+            return [dict(r) for r in results]
+        except sqlite3.OperationalError:
+            init_db()
+    return []
 
 
 def get_goal_progress(project: str) -> dict:
@@ -358,6 +375,34 @@ def get_notes_by_topic(topic: str) -> list[dict]:
 # Context Builder — smart context for LLM calls
 # ---------------------------------------------------------------------------
 
+def latest_outcome_for(user_message: str) -> str:
+    """
+    The newest outcome that shares a word with this utterance.
+
+    Read from the memories table itself. A brand-new row is visible here even
+    when the full-text index has not been queried yet.
+    """
+    words = [w.lower() for w in re.findall(r"[A-Za-z0-9]{4,}", user_message or "")]
+    if not words:
+        return ""
+    try:
+        conn = _get_db()
+        row = conn.execute(
+            "SELECT content FROM memories WHERE type = 'outcome' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+    except Exception:
+        return ""
+    if not row:
+        return ""
+    content = row["content"] or ""
+    lowered = content.lower()
+    if not any(word in lowered for word in words):
+        return ""
+    return content
+
+
 def build_memory_context(user_message: str) -> str:
     """Build relevant context from memories, tasks, and notes for the LLM.
 
@@ -388,6 +433,12 @@ def build_memory_context(user_message: str) -> str:
                      if not any(m["content"] == r["content"] for r in (relevant if 'relevant' in dir() else []))]
         if imp_lines:
             parts.append("KEY FACTS:\n" + "\n".join(imp_lines[:3]))
+
+    # Direct row read, so the next utterance can see an outcome saved on the
+    # previous turn without waiting on the full-text index.
+    latest = latest_outcome_for(user_message)
+    if latest:
+        parts.append("LATEST OUTCOME:\n  - " + latest)
 
     return "\n\n".join(parts) if parts else ""
 
@@ -444,35 +495,145 @@ def format_plan_for_voice(tasks: list[dict], events: list[dict]) -> str:
 # Memory extraction — learn from conversations
 # ---------------------------------------------------------------------------
 
+_MEMORY_CUES = (
+    "remember that",
+    "keep in mind that",
+    "my name is",
+    "my email is",
+    "i prefer",
+    "always use",
+    "never use",
+)
+
+_CORRECTION_PHRASES = (
+    "no, i said",
+    "i meant",
+    "that's wrong",
+    "that is wrong",
+)
+
+# A result that is a refusal or an outage is not something the next turn should
+# treat as a fact that happened.
+_OUTCOME_SKIP = (
+    "without inventing",
+    "not reachable",
+    "not wired",
+    "did not work",
+    "could not",
+    "failed",
+)
+
+
+def store_explicit_cue(user_text: str) -> str:
+    """
+    The rule half of memory extraction. Explicit phrases only, no model call.
+
+    Returns the stored clause, or "" when the sentence did not ask to be kept.
+    """
+    if not user_text or len(user_text) < 15:
+        return ""
+    lower = user_text.lower()
+    for cue in _MEMORY_CUES:
+        if cue not in lower:
+            continue
+        fact = user_text[lower.find(cue):].strip()
+        if len(fact) <= 5:
+            continue
+        remember(
+            content=fact,
+            mem_type="preference" if "prefer" in cue or "use" in cue else "fact",
+            source=user_text[:50],
+            importance=8,
+        )
+        return fact
+    return ""
+
+
+def _is_correction(text: str) -> bool:
+    folded = (text or "").lower().replace("\u2019", "'")
+    return any(phrase in folded for phrase in _CORRECTION_PHRASES)
+
+
+def _one_sentence(text: str) -> str:
+    flat = " ".join((text or "").split())
+    for mark in (". ", "? ", "! "):
+        if mark in flat:
+            return (flat.split(mark, 1)[0] + mark.strip()).strip()
+    return flat
+
+
+def record_turn_outcome(user_text: str, steps: list | None = None, corrections: str = "", outcome: str = "") -> None:
+    """
+    Remember an explicit cue, one real result, or a correction.
+
+    The model extractor stays unused. Chat and refusals do not grow the table.
+    """
+    try:
+        init_db()
+        steps = list(steps or [])
+        already_remembered = any(
+            (step.get("action") == "remember" and step.get("status") == "done")
+            for step in steps
+        )
+        if not already_remembered:
+            store_explicit_cue(user_text)
+
+        correction = (corrections or "").strip()
+        if not correction and _is_correction(user_text):
+            correction = (user_text or "").strip()
+        if correction:
+            remember(
+                content=correction,
+                mem_type="correction",
+                source="correction",
+                importance=8,
+            )
+
+        if outcome in {"refused", "failed", "no_action"}:
+            return
+        done = [
+            step for step in steps
+            if step.get("status") == "done" and step.get("action")
+        ]
+        if not done:
+            return
+        results = " ".join((step.get("result") or "") for step in done).lower()
+        if any(phrase in results for phrase in _OUTCOME_SKIP):
+            return
+        did = "; ".join(
+            f"{step.get('action') or ''} {step.get('target') or ''}".strip()
+            for step in done
+        )
+        content = f"Asked: {user_text}. Did: {did}. Result: {_one_sentence(done[-1].get('result') or '')}"
+        remember(
+            content=content[:300],
+            mem_type="outcome",
+            source="turn",
+            importance=6,
+        )
+    except Exception as exc:
+        log.warning("Turn outcome was not stored: %s", exc)
+
+
 async def extract_memories(user_text: str, jarvis_response: str, brain) -> list[str]:
     """After a conversation turn, extract any facts worth remembering."""
     if not user_text or len(user_text) < 15:
         return []
 
-    # Fast rule-based extraction for explicit memory cues (works instantly, no LLM lag)
-    lower = user_text.lower()
-    memory_cues = ["remember that", "keep in mind that", "my name is", "my email is", "i prefer", "always use", "never use"]
-    for cue in memory_cues:
-        if cue in lower:
-            fact = user_text[lower.find(cue):].strip()
-            if len(fact) > 5:
-                remember(
-                    content=fact,
-                    mem_type="preference" if "prefer" in cue or "use" in cue else "fact",
-                    source=user_text[:50],
-                    importance=8,
-                )
-                return [fact]
+    # The rule portion runs on its own from the turn runner. This function is
+    # not called from there: its model branch filled memory with junk.
+    fact = store_explicit_cue(user_text)
+    if fact:
+        return [fact]
 
     # If running in local brain mode, skip background LLM extraction to keep Ollama responsive
-    from server import USE_LOCAL_BRAIN, GEMINI_API_KEY
-    if USE_LOCAL_BRAIN or not GEMINI_API_KEY or not brain:
+    from app.core.config import settings
+    if settings.use_local_brain or not settings.use_omniroute or not brain:
         return []
 
     try:
-        from server import VISION_MODEL
         response = await brain.generate(
-            model=VISION_MODEL,
+            model=settings.vision_model,
             max_tokens=200,
             system=(
                 "Extract facts worth remembering from this conversation. "

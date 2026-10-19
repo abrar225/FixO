@@ -13,6 +13,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var isAudioActive = false
     private var socketSource: DispatchSourceRead?
     private var listenDeadline: DispatchWorkItem?
+    private var micMenuItem: NSMenuItem?
+
+    var manualGlowActive: Bool { isGlowActive }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
@@ -26,6 +29,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // connection, one ear, one transcript stream.
         audioEngine.onBufferReceived = { pcm in FixoLink.shared.sendAudio(pcm) }
 
+        // Re-announce listening state whenever the daemon WebSocket reconnects
+        FixoLink.shared.onLinkUp = { [weak self] in
+            guard let self = self, self.isAudioActive else { return }
+            FixoLink.shared.send(["type": "fixo_listen", "mode": "push_to_talk"])
+        }
+
         // Link to the daemon at launch and stay hidden until asked to open, so a
         // spoken "god's eye view" lands in a native window instead of mounting a
         // second globe inside the browser tab.
@@ -33,29 +42,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSLog("[FixO Native] Microphone permission: \(NativeAudioEngine.permissionState()).")
         NSLog("[FixO Native] Daemon & Menu Bar controller initialized.")
+
+        // Automatically start listening at launch so FixO hears commands immediately
+        startAlwaysOnListening()
     }
 
-    /// Push-to-talk: open the ear for a fixed window, then close it again.
-    /// Called by the globe's microphone button and by the menu.
-    func startListening(seconds: TimeInterval = 6) {
+    func startAlwaysOnListening() {
         guard !isAudioActive else { return }
         let begin = {
-            // Announce first, then open the tap. Frames start flowing the moment
-            // capture begins, and a frame arriving before this message makes the
-            // daemon build the ear in the wrong mode.
-            FixoLink.shared.send([
-                "type": "fixo_listen",
-                "mode": "push_to_talk",
-                "seconds": seconds,
-            ])
             do {
                 try self.audioEngine.startCapture()
                 self.isAudioActive = true
-                self.glowManager.activate()
-                NSLog("[FixO Native] Listening for \(Int(seconds))s.")
-                let stop = DispatchWorkItem { self.stopListening() }
-                self.listenDeadline = stop
-                DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: stop)
+                self.micMenuItem?.title = "Mute Microphone"
+                FixoLink.shared.send(["type": "fixo_listen", "mode": "push_to_talk"])
+                NSLog("[FixO Native] Continuous microphone listening active.")
             } catch {
                 NSLog("[FixO Native] Cannot open the microphone: \(error)")
             }
@@ -63,10 +63,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if NativeAudioEngine.permissionState() == "authorized" {
             begin()
         } else {
+            NSApp.activate(ignoringOtherApps: true)
             NativeAudioEngine.requestPermission { granted in
                 if granted { begin() } else { NSLog("[FixO Native] Microphone denied.") }
             }
         }
+    }
+
+    /// Push-to-talk / explicit command trigger: ensure mic is capturing and highlight glow.
+    func startListening(seconds: TimeInterval = 10) {
+        listenDeadline?.cancel()
+        listenDeadline = nil
+        if !isAudioActive {
+            startAlwaysOnListening()
+        } else {
+            FixoLink.shared.send([
+                "type": "fixo_listen",
+                "mode": "push_to_talk",
+                "seconds": seconds,
+            ])
+        }
+        glowManager.activate()
+        let stop = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if !self.isGlowActive { self.glowManager.deactivate() }
+        }
+        listenDeadline = stop
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: stop)
     }
 
     func stopListening() {
@@ -75,11 +98,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard isAudioActive else { return }
         isAudioActive = false
         audioEngine.stopCapture()
+        micMenuItem?.title = "Unmute Microphone"
         FixoLink.shared.send(["type": "fixo_listen", "off": true])
-        // The glow is shared with the manual toggle: do not put out a glow the
-        // user turned on themselves just because the ear closed.
         if !isGlowActive { glowManager.deactivate() }
-        NSLog("[FixO Native] Ear closed.")
+        NSLog("[FixO Native] Microphone muted.")
     }
 
     private func setupStatusBar() {
@@ -97,9 +119,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         glowItem.target = self
         menu.addItem(glowItem)
 
-        let audioItem = NSMenuItem(title: "Listen for a Command", action: #selector(listenOnce), keyEquivalent: "l")
+        let audioItem = NSMenuItem(title: "Mute Microphone", action: #selector(listenOnce), keyEquivalent: "l")
         audioItem.target = self
         menu.addItem(audioItem)
+        self.micMenuItem = audioItem
 
         let gevItem = NSMenuItem(title: "Open God's Eye View", action: #selector(toggleGev), keyEquivalent: "e")
         gevItem.target = self
@@ -125,7 +148,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func listenOnce() {
-        if isAudioActive { stopListening() } else { startListening(seconds: 8) }
+        if isAudioActive { stopListening() } else { startAlwaysOnListening() }
     }
 
     @objc private func toggleGev() {

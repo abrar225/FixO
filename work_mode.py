@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -33,16 +34,31 @@ def available_coding_engines() -> dict[str, bool]:
     """Return installed coding engines."""
     return {
         "opencode": shutil.which("opencode") is not None,
+        "antigravity": shutil.which("agy") is not None,
+        "grok": shutil.which("grok") is not None,
         "ollama": shutil.which("ollama") is not None,
     }
 
 
 def select_default_engine() -> str | None:
-    """Pick the best installed engine."""
+    """Pick the best installed engine. OpenCode, then Antigravity, Grok, Ollama."""
     available = available_coding_engines()
-    if available["opencode"]:
+    for name in ("opencode", "antigravity", "grok", "ollama"):
+        if available.get(name):
+            return name
+    return None
+
+
+def named_engine(text: str) -> str | None:
+    """An engine the user named in the sentence, when they named one."""
+    lowered = (text or "").lower()
+    if re.search(r"\b(?:agy|antigravity)\b", lowered):
+        return "antigravity"
+    if re.search(r"\bgrok\b", lowered):
+        return "grok"
+    if re.search(r"\bopencode\b", lowered):
         return "opencode"
-    if available["ollama"]:
+    if re.search(r"\bollama\b", lowered):
         return "ollama"
     return None
 
@@ -275,12 +291,107 @@ class OllamaEngine(CodingEngine):
             self.history = [item for item in history if isinstance(item, dict)]
 
 
+class _CliEngine(CodingEngine):
+    """A coding CLI opened in Terminal. The voice path does not wait for it to finish."""
+
+    binary = ""
+    label = "The engine"
+
+    def __init__(self, working_dir: str):
+        self.working_dir = working_dir
+
+    def is_available(self) -> bool:
+        return shutil.which(self.binary) is not None
+
+    def command(self, project_dir: str, prompt: str) -> str:
+        raise NotImplementedError
+
+    async def send(self, user_text: str) -> str:
+        return f"{self.label} is running in Terminal, sir."
+
+    async def launch_terminal(self, project_dir: str, prompt: str) -> dict:
+        if not self.is_available():
+            return {"success": False, "confirmation": f"{self.label} is not installed, sir."}
+        from actions import open_terminal
+
+        return await open_terminal(self.command(project_dir, prompt))
+
+
+class AntigravityEngine(_CliEngine):
+    name = "antigravity"
+    binary = "agy"
+    label = "Antigravity"
+
+    def command(self, project_dir: str, prompt: str) -> str:
+        import shlex
+
+        return (
+            f"cd {shlex.quote(project_dir)} && "
+            f"agy {shlex.quote(prompt)} --project {shlex.quote(project_dir)}"
+        )
+
+
+class GrokBuildEngine(_CliEngine):
+    name = "grok"
+    binary = "grok"
+    label = "Grok"
+
+    def command(self, project_dir: str, prompt: str) -> str:
+        import shlex
+
+        return f"cd {shlex.quote(project_dir)} && grok build {shlex.quote(prompt)}"
+
+
 def _make_engine(engine_name: str, working_dir: str, project_name: str) -> CodingEngine:
     if engine_name == "opencode":
         return OpenCodeEngine(working_dir)
+    if engine_name == "antigravity":
+        return AntigravityEngine(working_dir)
+    if engine_name == "grok":
+        return GrokBuildEngine(working_dir)
     if engine_name == "ollama":
         return OllamaEngine(working_dir, project_name)
     raise ValueError(f"Unsupported coding engine: {engine_name}")
+
+
+def detect_test_command(project_dir: str) -> str | None:
+    """The test command for this folder, from the files that are actually there."""
+    root = Path(project_dir)
+    if not root.is_dir():
+        return None
+    if (root / "pytest.ini").exists() or (root / "tests").is_dir():
+        return "pytest"
+    if (root / "package.json").exists():
+        return "npm test"
+    if (root / "Makefile").exists():
+        return "make test"
+    return None
+
+
+async def run_project_checks(project_dir: str) -> str:
+    """Run the project's own test command and say whether it passed."""
+    command = detect_test_command(project_dir)
+    if not command:
+        return "I cannot see a test runner in this project, sir."
+    try:
+        process = await asyncio.create_subprocess_shell(
+            command,
+            cwd=project_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=120)
+    except Exception as exc:
+        log.warning("Project tests did not run: %s", exc)
+        return "The tests did not run, sir."
+    raw = (stdout or b"").decode("utf-8", errors="ignore")
+    try:
+        get_voice_session().note_output(raw)
+    except Exception as exc:
+        log.debug("Test output was not stored: %s", exc)
+    if process.returncode == 0:
+        return "The tests passed, sir."
+    return "The tests failed, sir."
 
 
 class WorkSession:
@@ -293,6 +404,7 @@ class WorkSession:
         self._status = "idle"
         self._engine_name: str | None = None
         self._engine: CodingEngine | None = None
+        self._last_output = ""
 
     @property
     def active(self) -> bool:
@@ -301,6 +413,20 @@ class WorkSession:
     @property
     def project_name(self) -> str | None:
         return self._project_name
+
+    @property
+    def project_dir(self) -> str | None:
+        return self._working_dir
+
+    @property
+    def last_output(self) -> str:
+        return self._last_output
+
+    def note_output(self, text: str) -> None:
+        """Keep the last 50 lines of engine or test output for the next question."""
+        lines = (text or "").splitlines()
+        self._last_output = "\n".join(lines[-50:])
+        self._save_session()
 
     @property
     def status(self) -> str:
@@ -353,6 +479,7 @@ class WorkSession:
         self._status = "idle"
         self._engine_name = None
         self._engine = None
+        self._last_output = ""
         self._clear_session()
         log.info(f"Work mode ended for {project}")
 
@@ -365,6 +492,7 @@ class WorkSession:
                 "working_dir": self._working_dir,
                 "engine_name": self._engine_name,
                 "engine_state": self._engine.snapshot() if self._engine else {},
+                "last_output": self._last_output,
             }))
         except Exception as exc:
             log.debug(f"Failed to save session: {exc}")
@@ -392,6 +520,7 @@ class WorkSession:
             await self.start(working_dir, project_name, engine_name=engine_name)
             if self._engine:
                 self._engine.restore(data.get("engine_state", {}))
+            self._last_output = data.get("last_output") or ""
             self._status = "idle"
             log.info(f"Restored work session: {self._project_name} ({self._engine_name})")
             return True
@@ -424,6 +553,23 @@ def is_casual_question(text: str) -> bool:
         return True
 
     return any(p in t for p in casual_patterns)
+
+
+_voice_session: WorkSession | None = None
+
+
+def get_voice_session() -> WorkSession:
+    """The one coding session the voice path continues across turns."""
+    global _voice_session
+    if _voice_session is None:
+        _voice_session = WorkSession()
+    return _voice_session
+
+
+def reset_voice_session() -> None:
+    """Drop the in-memory session. The next voice build starts clean."""
+    global _voice_session
+    _voice_session = None
 
 
 def create_session_tracker(

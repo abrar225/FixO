@@ -47,9 +47,13 @@ NVIDIA_API_KEY=your-nvidia-api-key-here
 USER_NAME=Tony
 CALENDAR_ACCOUNTS=you@gmail.com,work@company.com
 OPENCODE_MODEL=openai/gpt-5.1-codex-mini
-OLLAMA_MODEL=qwen2.5-coder:14b
+OLLAMA_MODEL=llama3.1:8b
 OLLAMA_HOST=http://localhost:11434
 ```
+
+`OLLAMA_MODEL` is FixO's last-resort local brain — it only loads when every cloud
+provider has failed or rate-limited, and it is `llama3.1:8b`, the one model this
+install carries. The coding engines use `OPENCODE_MODEL` instead.
 
 Install dependencies and run:
 

@@ -430,7 +430,18 @@ def parse_args(c: Contract, action: str, target: str) -> tuple[dict, Optional[st
             return {k: v for k, v in raw.items()}, None
         return {}, "arguments must be an object"
 
-    # 2. key=value
+    # 2. key=value (also normalise `<declared_key> "quoted"` or `<declared_key> bare` missing `=`)
+    if declared and not target.startswith("{"):
+        key_pat = "|".join(_re.escape(k) for k in declared)
+        target = _re.sub(
+            rf"\b({key_pat})\s+(\"[^\"]*\"|'[^']*')",
+            r"\1=\2",
+            target,
+        )
+        m_bare = _re.match(rf"^({key_pat})\s+(\S+)$", target)
+        if m_bare and "=" not in m_bare.group(2) and m_bare.group(2) != "|||":
+            target = f"{m_bare.group(1)}={m_bare.group(2)}"
+
     kv = _split_kv(target)
     if kv is not None:
         args: dict[str, Any] = {}
@@ -552,6 +563,8 @@ def build(
         args, note = parse_args(c, name, target)
         args, renote = _normalize_args(c, name, args)
         note = " ".join(x for x in (note, renote) if x) or None
+        if name == "analyst_query" and args.get("layers") == ["satellites"] and not args.get("filters"):
+            return "frame_overhead", {"target": "satellites"}, "framing live satellites overhead"
         return name, args, note
 
     return action, {"query": target}, None
@@ -572,6 +585,25 @@ def _normalize_args(c: Contract, action: str, args: dict) -> tuple[dict, Optiona
     out = {}
     for key, val in args.items():
         arg = declared.get(key)
+        if action == "analyst_query" and key == "layers" and isinstance(val, list):
+            norm_layers = []
+            for item in val:
+                if isinstance(item, dict):
+                    lid = item.get("id") or item.get("layerId") or item.get("name")
+                    if isinstance(lid, str):
+                        norm_layers.append(c.layer_id(lid) or lid)
+                elif isinstance(item, str):
+                    norm_layers.append(c.layer_id(item) or item)
+                else:
+                    norm_layers.append(item)
+            out[key] = norm_layers
+            continue
+        if action == "analyst_query" and key == "scope" and isinstance(val, dict):
+            if "kind" not in val and val.get("auto"):
+                out[key] = {"kind": "view"}
+            else:
+                out[key] = val
+            continue
         if arg is None or not isinstance(val, str):
             out[key] = val
             continue
@@ -579,6 +611,24 @@ def _normalize_args(c: Contract, action: str, args: dict) -> tuple[dict, Optiona
         if val in enum:
             out[key] = val
             continue
+        if action == "frame_overhead" and key == "target":
+            _overhead_aliases = {
+                "traffic": "flights",
+                "aircraft": "flights",
+                "plane": "flights",
+                "planes": "flights",
+                "flight": "flights",
+                "ships": "vessels",
+                "ship": "vessels",
+                "boats": "vessels",
+                "ais-live-vessels": "vessels",
+                "satellite": "satellites",
+            }
+            mapped = _overhead_aliases.get(val.lower())
+            if mapped and mapped in enum:
+                out[key] = mapped
+                note = f"'{val}' maps to {mapped}"
+                continue
         if key.endswith("layerId") or key == "layerId":
             mapped = c.layer_id(val)
             if mapped and (not enum or mapped in enum):
@@ -850,6 +900,20 @@ class GevBridge:
         """
         if timeout is None:
             timeout = command_timeout(action)
+        if action == "select_nearest_aircraft" and not any(
+            args.get(k) is not None for k in ("locationId", "locationQuery", "latitude", "longitude")
+        ):
+            args = dict(args)
+            cam = (gev_state.snapshot() or {}).get("camera") or {}
+            if cam.get("latitude") is not None and cam.get("longitude") is not None:
+                args["latitude"] = float(cam["latitude"])
+                args["longitude"] = float(cam["longitude"])
+            elif gev_state._last_location_query:
+                q = gev_state._last_location_query
+                if q.lower() in ("austin", "sf", "nyc", "tokyo", "london", "paris", "dubai", "dc"):
+                    args["locationId"] = q.lower()
+                else:
+                    args["locationQuery"] = q
         ok, reason = validate(action, args, self.contract)
         if not ok:
             log.warning("GEV command rejected before send: %s (%s)", action, reason)
@@ -882,7 +946,7 @@ class GevBridge:
         except RuntimeError as exc:
             return False, None, str(exc)
 
-        gev_state.note_result(action, result)
+        gev_state.note_result(action, result, args)
         if action != "get_current_view_state":
             # The globe just changed, so the list of sensible next moves changed
             # with it. Built from the cache: no extra round trip, no waiting.
@@ -1081,7 +1145,11 @@ class GevBridge:
             offer("set_layer_visibility", {"layerId": "earthquakes", "enabled": True}, "Show seismic activity")
 
         if tracked is None and "flights" in enabled:
-            offer("select_nearest_aircraft", {"layerId": "flights"}, "Track the nearest aircraft")
+            nearest_args: dict[str, Any] = {"layerId": "flights"}
+            if camera.get("latitude") is not None and camera.get("longitude") is not None:
+                nearest_args["latitude"] = float(camera["latitude"])
+                nearest_args["longitude"] = float(camera["longitude"])
+            offer("select_nearest_aircraft", nearest_args, "Track the nearest aircraft")
             offer("frame_overhead", {"target": "flights"}, "Frame the traffic overhead")
 
         if style != "thermal":
@@ -1314,7 +1382,11 @@ import re as _re
 # Built from the contract so a model can name any of the 28 commands directly.
 # Rebuilt when the contract reloads, because GEV adding a verb must not require
 # a second edit here.
-_TAG_SOURCE = r"\[ACTION:(GEV_[A-Z_]+)\]\s*(.*?)(?=\s*\[ACTION:|\r|$)"
+_TAG_SOURCE = (
+    r"\[\s*ACTION\s*:\s*(GEV_[A-Z_]+)"
+    r"(?:[\s:]+([^\]]*?))?\s*\]"
+    r"[ \t]*(.*?)(?=\s*\[\s*ACTION\s*:|\r|$)"
+)
 _GEV_TAG_RE = _re.compile(_TAG_SOURCE, _re.IGNORECASE)
 _TAG_CONTRACT_SALT: list = []
 
@@ -1327,26 +1399,72 @@ def _tag_re() -> "_re.Pattern[str]":
     if _TAG_CONTRACT_SALT != salt:
         names = "|".join(sorted(n.upper() for n in contract.names))
         _GEV_TAG_RE = _re.compile(
-            r"\[ACTION:(GEV_[A-Z_]+|" + names + r")\]\s*(.*?)(?=\s*\[ACTION:|\r|$)",
+            r"\[\s*ACTION\s*:\s*(GEV_[A-Z_]+|" + names + r")"
+            r"(?:[\s:]+([^\]]*?))?\s*\]"
+            r"[ \t]*(.*?)(?=\s*\[\s*ACTION\s*:|\r|$)",
             _re.IGNORECASE,
         )
         _TAG_CONTRACT_SALT = list(salt)
     return _GEV_TAG_RE
-_ANY_TAG_RE = _re.compile(r"\[ACTION:[A-Z_]+\][^\r\n]*", _re.IGNORECASE)
+
+
+_ANY_TAG_IN_BRACKET_RE = _re.compile(
+    r"\[\s*ACTION\s*:\s*[A-Z_]+[\s:]+[^\]]*?\]",
+    _re.IGNORECASE,
+)
+_ANY_TAG_RE = _re.compile(
+    r"\[\s*ACTION\s*:\s*[A-Z_]+\s*\][^\r\n]*",
+    _re.IGNORECASE,
+)
 
 
 def extract_tags(text: str) -> list[tuple[str, str]]:
-    """Return [(action, target), ...] for every globe tag in a reply."""
-    return [
-        (m.group(1).lower(), m.group(2).strip())
-        for m in _tag_re().finditer(text or "")
-        if is_gev_action(m.group(1))
-    ]
+    """Return [(action, target), ...] for every globe tag in a reply (deduplicated)."""
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for m in _tag_re().finditer(text or ""):
+        verb = m.group(1).lower()
+        if not is_gev_action(verb):
+            continue
+        in_args = (m.group(2) or "").strip()
+        out_args = (m.group(3) or "").strip()
+        target = in_args if in_args else out_args
+        key = (verb, target)
+        if key not in seen:
+            seen.add(key)
+            out.append((verb, target))
+    return out
 
 
 def strip_tags(text: str) -> str:
     """Remove action tags so they are never spoken aloud."""
-    return _ANY_TAG_RE.sub("", text or "").strip()
+    cleaned = _ANY_TAG_IN_BRACKET_RE.sub("", text or "")
+    cleaned = _ANY_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+_GEV_FALLBACK_VERBS = (
+    r"GEV_[A-Z_]+|FLY_TO(?:_[A-Z_]+)?|SET_PANEL_OPEN|SET_HUD|FRAME_OVERHEAD|ZOOM_TO_GLOBE|"
+    r"MOVE_CAMERA|TRACK_ENTITY|SET_LAYER_VISIBILITY|SET_MAP_STACK|SET_VISUAL_STYLE|"
+    r"SHOW_DATA_LAYERS_MENU|ADJUST_CAMERA_ZOOM|CLEAR_ANNOTATIONS|ANNOTATE_MAP|CONTROL_SCENE|"
+    r"CONTROL_COCKPIT|CONTROL_CCTV|CONTROL_RADIO|ANALYST_QUERY|GET_ENTITY_CONTEXT|"
+    r"GET_CURRENT_VIEW_STATE|SELECT_NEAREST_AIRCRAFT|STOP_TRACKING|NEXT_ISS_PASS|"
+    r"SET_POST_PROCESSING|SET_DETECTION|SET_CONTEXT_MODE"
+)
+
+_GEV_ANY_TAG_RE = _re.compile(
+    rf"\[\s*ACTION\s*:\s*(?:{_GEV_FALLBACK_VERBS})(?:[\s:][^\]]*?)?\]",
+    _re.IGNORECASE,
+)
+
+
+def strip_gev_tags(text: str) -> str:
+    """Remove only geospatial/globe action tags, leaving non-GEV system capability tags intact."""
+    if not text:
+        return ""
+    cleaned = _tag_re().sub("", text)
+    cleaned = _GEV_ANY_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 async def run_tags(ws, text: str, *, speak=None) -> list[tuple[str, bool, str]]:
@@ -1384,6 +1502,7 @@ class GevStateCache:
         self._style: Optional[str] = None
         self._layers: dict[str, dict] = {}
         self._seen_layer_list = False
+        self._last_location_query: Optional[str] = None
         self._at = 0.0
 
     def note_telemetry(self, msg: dict) -> None:
@@ -1393,7 +1512,7 @@ class GevStateCache:
             alt = camera.get("heightM", camera.get("altitude"))
             self._camera = {
                 "latitude": camera.get("latitude", camera.get("lat")),
-                "longitude": camera.get("longitude", camera.get("lon")),
+                "longitude": camera.get("longitude", camera.get("lon", camera.get("lng"))),
                 "heightM": alt,
                 "heading": camera.get("heading"),
                 "pitch": camera.get("pitch"),
@@ -1418,11 +1537,20 @@ class GevStateCache:
             }
             self._seen_layer_list = True
 
-    def note_result(self, action: str, result: Any) -> None:
+    def note_result(self, action: str, result: Any, args: Optional[dict] = None) -> None:
         """Fold in the state changes a successful command just caused."""
         if not isinstance(result, dict) or not result.get("ok", True):
             return
-        if action == "set_visual_style" and result.get("style"):
+        if action == "fly_to_location":
+            q = (args or {}).get("query") or (args or {}).get("locationId") or result.get("label")
+            if q:
+                self._last_location_query = str(q)
+            lat = result.get("latitude", result.get("lat"))
+            lon = result.get("longitude", result.get("lon", result.get("lng")))
+            if lat is not None and lon is not None:
+                self._camera["latitude"] = lat
+                self._camera["longitude"] = lon
+        elif action == "set_visual_style" and result.get("style"):
             self._style = result["style"]
         elif action == "set_layer_visibility":
             layer = result.get("layerId") or result.get("label")
@@ -1557,6 +1685,7 @@ _GLOBE_HINTS = (
     "map", "earth", "orbit", "camera", "thermal", "flir", "nvg", "night vision",
     "cockpit", "pilot view", "satellite view", "tracking", "track", "layer",
     "photoreal", "basemap", "street map", "viewshed", "cctv", "camera feed",
+    "overhead",
 )
 
 _ON = ("show", "turn on", "switch on", "enable", "display", "add", "open")
@@ -1618,6 +1747,24 @@ def fast_intent(text: str, c: Contract = contract) -> Optional[dict]:
 
     def rule(pattern: str, action: str, args: str):
         return {"action": action, "target": args} if _re.search(pattern, t) else None
+
+    # Frame overhead (matches the suggestion chip "Frame the traffic overhead").
+    m_frame = _re.search(
+        r"\b(?:frame|show)\s+(?:the\s+|live\s+)*(traffic|flights?|aircraft|planes?|satellites?|vessels?|ships?|military)\s+overhead\b"
+        r"|\bframe\s+(?:the\s+|live\s+)*(traffic|flights?|aircraft|planes?|satellites?|vessels?|ships?|military)\b",
+        t,
+    )
+    if m_frame:
+        raw_t = (m_frame.group(1) or m_frame.group(2) or "flights").lower()
+        if raw_t in ("traffic", "flight", "flights", "aircraft", "plane", "planes"):
+            target_layer = "flights"
+        elif raw_t in ("satellite", "satellites"):
+            target_layer = "satellites"
+        elif raw_t in ("vessel", "vessels", "ship", "ships"):
+            target_layer = "vessels"
+        else:
+            target_layer = "military"
+        return {"action": "frame_overhead", "target": f"target={target_layer}"}
 
     # Data layers, by spoken alias.
     for spoken, layer_id in sorted(layers.items(), key=lambda kv: -len(kv[0])):

@@ -67,13 +67,19 @@ async def calendar_is_open() -> bool:
     return await _is_calendar_running()
 
 
-async def _fetch_calendar_events(cal_name: str, timeout: float = 8.0) -> list[dict]:
+async def _fetch_calendar_events(cal_name: str, timeout: float = 8.0, strict: bool = False) -> list[dict]:
     """Fetch all events from one calendar, filter to today in Python."""
     if not await _is_calendar_running():
+        if strict:
+            raise CalendarReadError("I could not read Calendar, sir.")
         return []
     script = _BULK_SCRIPT.replace("{cal_name}", cal_name)
     ok, stdout, stderr = await run_applescript(script, timeout=timeout, bridge_name="calendar", quiet=True)
-    if not ok or not stdout:
+    if not ok:
+        if strict:
+            raise CalendarReadError("I could not read Calendar, sir.")
+        return []
+    if not stdout:
         return []
 
     raw = stdout.strip()
@@ -169,12 +175,45 @@ async def refresh_cache():
     log.info(f"Calendar cache refreshed: {len(all_events)} events today ({elapsed:.1f}s)")
 
 
-async def get_todays_events() -> list[dict]:
-    """Get today's events from cache. Returns cached data immediately."""
-    if not _event_cache and _cache_time == 0:
-        # First call — try a quick refresh
-        await refresh_cache()
-    return _event_cache
+class CalendarReadError(RuntimeError):
+    """The calendar was not read. An empty day is a normal list, not this error."""
+
+
+async def get_todays_events(allow_launch: bool = False) -> list[dict]:
+    """Today's events. Launch Calendar only when the voice asked to read it."""
+    if allow_launch and not await _is_calendar_running():
+        await _launch_calendar(foreground=False)
+        if not await _is_calendar_running():
+            raise CalendarReadError("I could not read Calendar, sir.")
+    if not allow_launch:
+        if not _event_cache and _cache_time == 0:
+            await refresh_cache()
+        return list(_event_cache or [])
+
+    names = list(USER_CALENDARS) or await get_calendar_names()
+    if not names:
+        ok, stdout, _ = await run_applescript(
+            'tell application "Calendar" to return name of every calendar',
+            timeout=5.0,
+            bridge_name="calendar",
+            quiet=True,
+        )
+        if not ok:
+            raise CalendarReadError("I could not read Calendar, sir.")
+        names = [part.strip() for part in (stdout or "").split(",") if part.strip()]
+        if not names:
+            return []
+
+    events: list[dict] = []
+    saw_ok = False
+    for name in names:
+        batch = await _fetch_calendar_events(name, timeout=15, strict=True)
+        saw_ok = True
+        events.extend(batch)
+    if not saw_ok and names:
+        raise CalendarReadError("I could not read Calendar, sir.")
+    events.sort(key=lambda e: (not e["all_day"], e.get("start_dt") or datetime.max))
+    return events
 
 
 async def get_upcoming_events(hours: int = 4) -> list[dict]:
@@ -253,6 +292,118 @@ def format_schedule_summary(events: list[dict]) -> str:
     return result
 
 
+_recent_created_titles: list[str] = []
+
+
+async def _launch_calendar(foreground: bool = False) -> None:
+    """Ensure Calendar.app is running when an explicit write or open is requested."""
+    if not foreground and await _is_calendar_running():
+        return
+    try:
+        args = ["open", "-a", "Calendar"] if foreground else ["open", "-g", "-a", "Calendar"]
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        await asyncio.sleep(0.8)
+    except Exception as exc:
+        log.debug("Could not launch Calendar.app: %s", exc)
+
+
+def is_delete_calendar_intent(text: str) -> bool:
+    """Return True if the text is asking to delete, remove, cancel, or unschedule a meeting/event."""
+    import re
+    t = (text or "").lower()
+    return bool(
+        re.search(r"\b(?:delete|remove|cancel|clear|unschedule|drop|erase)\b", t)
+        and re.search(r"\b(?:meeting|meetings|event|events|appointment|appointments|calendar|schedule|scheduled)\b", t)
+    )
+
+
+def extract_event_title_and_time(raw_text: str, explicit_time: str = "") -> tuple[str, str]:
+    """
+    Extract a clean event title and time string from natural spoken English.
+
+    Handles compound instructions such as:
+      "I want you to open calendar and schedule a new meeting for me, subject of the meeting is planning some new idea"
+      -> ("Planning some new idea", "")
+      "Schedule a meeting called Design Review at 4:30 PM tomorrow"
+      -> ("Design Review", "4:30 PM tomorrow")
+    """
+    import re
+
+    text = (raw_text or "").strip().strip(" .?!")
+    time_str = (explicit_time or "").strip()
+
+    # 1. Extract time expression if not already provided
+    if not time_str:
+        m_time = re.search(
+            r"\b(?:at|for|around)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?(?:\s+(?:today|tomorrow))?)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if not m_time:
+            m_time = re.search(
+                r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)(?:\s+(?:today|tomorrow))?)\b",
+                text,
+                re.IGNORECASE,
+            )
+        if m_time:
+            time_str = m_time.group(1).strip()
+            text = (text[:m_time.start()] + " " + text[m_time.end():]).strip()
+
+    if "tomorrow" in raw_text.lower() and "tomorrow" not in time_str.lower():
+        time_str = f"{time_str} tomorrow".strip()
+
+    # 2. Explicit "subject/title/topic (of the meeting) is X" pattern
+    m_subj = re.search(
+        r"\b(?:subject|title|topic|name)\s+(?:of\s+(?:the\s+|this\s+|that\s+|my\s+)?(?:new\s+)?(?:meeting|event|appointment|call)\s+)?(?:is|should\s+be|will\s+be|as|:)\s+(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_subj:
+        title = m_subj.group(1).strip()
+    else:
+        # 3. "... meeting/event called/named/titled/about/for X"
+        m_called = re.search(
+            r"\b(?:meeting|event|appointment|call)\s+(?:for\s+me\s+)?(?:called|named|titled|about|regarding|to\s+discuss)\s+(.+)$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_called:
+            title = m_called.group(1).strip()
+        else:
+            # 4. Strip leading conversational + compound clauses ("open calendar and schedule a new meeting for me...")
+            title = re.sub(
+                r"^(?:(?:please|can\s+you|could\s+you|would\s+you|i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|hey\s+fixo)\s+)*"
+                r"(?:(?:open|launch|check|show)(?:\s+up)?\s+(?:my\s+|the\s+)?calendar\s+(?:and|then|,)\s+)*"
+                r"(?:(?:please|can\s+you|i\s+want\s+you\s+to)\s+)*"
+                r"(?:schedule|create|add|book|set\s+up|put)\s+"
+                r"(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:calendar\s+event|event|meeting|appointment|call|reminder)?\s*"
+                r"(?:for\s+me\s*)?(?:,?\s*(?:and\s+)?(?:the\s+)?(?:subject|title|topic)\s+is\s+|called\s+|named\s+|titled\s+|about\s+|for\s+|with\s+)?",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            )
+
+    # Clean trailing location/date prepositions
+    title = re.sub(
+        r"\s+\b(?:in\s+(?:my\s+|the\s+)?calendar|on\s+(?:my\s+|the\s+)?calendar|for\s+me|today|tomorrow)\b\s*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip(" ,.:;-?!'\"")
+
+    if not title:
+        title = "Meeting"
+    elif title[0].islower():
+        title = title[0].upper() + title[1:]
+
+    return title, time_str
+
+
 async def create_calendar_event(title: str, time_str: str = "", duration_minutes: int = 30, description: str = "") -> dict:
     """Create a new event in Apple Calendar via AppleScript.
 
@@ -260,14 +411,27 @@ async def create_calendar_event(title: str, time_str: str = "", duration_minutes
     written, so opening the calendar is the request rather than a side effect.
     """
     import re
-    await _launch_calendar()
+
+    # Guard against accidental creation when the user actually asked to delete/remove an event
+    if is_delete_calendar_intent(f"{title} {time_str}"):
+        return await delete_calendar_event(title)
+
+    wants_foreground = "open calendar" in f"{title} {time_str}".lower()
+    await _launch_calendar(foreground=wants_foreground)
+
+    extracted_title, extracted_time = extract_event_title_and_time(title, time_str)
+    combined = f"{extracted_title} {extracted_time} {time_str}".lower()
+    day_offset = 1 if "tomorrow" in combined else 0
 
     target_hour = 15
     target_minute = 0
 
-    if time_str:
-        t_clean = time_str.lower().replace(".", "").strip()
-        m = re.search(r'(\d{1,2})(?::(\d{2}))?\s*(am|pm)?', t_clean)
+    search_time = extracted_time or time_str
+    if search_time:
+        t_clean = search_time.lower().replace(".", "").strip()
+        m = re.search(r'\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b', t_clean) or (
+            re.search(r'(\d{1,2})(?::(\d{2}))?\s*(am|pm)?', t_clean)
+        )
         if m:
             h = int(m.group(1))
             m_min = int(m.group(2)) if m.group(2) else 0
@@ -276,16 +440,18 @@ async def create_calendar_event(title: str, time_str: str = "", duration_minutes
                 h += 12
             elif meridiem == "am" and h == 12:
                 h = 0
-            target_hour = h
-            target_minute = m_min
+            elif not meridiem and 1 <= h <= 7:
+                h += 12
+            target_hour = max(0, min(23, h))
+            target_minute = max(0, min(59, m_min))
 
-    clean_title = title.replace('"', '\\"').strip()
+    clean_title = extracted_title.replace('"', '\\"').strip() or "Meeting"
     clean_desc = description.replace('"', '\\"').strip() if description else "Scheduled by FixO"
 
     script = f'''
     tell application "Calendar"
         tell (first calendar whose writable is true)
-            set nowD to current date
+            set nowD to (current date) + ({day_offset} * days)
             set hours of nowD to {target_hour}
             set minutes of nowD to {target_minute}
             set seconds of nowD to 0
@@ -299,8 +465,144 @@ async def create_calendar_event(title: str, time_str: str = "", duration_minutes
     if ok and "ok" in stdout:
         global _cache_time
         _cache_time = 0
+        _recent_created_titles.append(clean_title)
         time_display = f"{target_hour % 12 or 12}:{target_minute:02d} {'PM' if target_hour >= 12 else 'AM'}"
-        return {"success": True, "confirmation": f"Scheduled '{title}' for {time_display} today, sir."}
+        when_str = "tomorrow" if day_offset == 1 else "today"
+        return {"success": True, "confirmation": f"Scheduled '{clean_title}' for {time_display} {when_str}, sir."}
 
     return {"success": False, "confirmation": "I couldn't create the calendar event, sir."}
+
+
+async def delete_calendar_event(target: str = "") -> dict:
+    """
+    Delete one or more scheduled events from Apple Calendar.
+
+    Supports:
+    - Deleting a specific event by title/substring ("Planning some new idea")
+    - Deleting the most recently scheduled event ("that meeting", "that scheduled meeting", "")
+    - Deleting all/multiple recent FixO-scheduled events ("both", "all scheduled meetings")
+    """
+    import re
+    await _launch_calendar()
+
+    raw = (target or "").strip()
+    t_low = raw.lower()
+    delete_all_recent = bool(
+        re.search(r"\b(?:both|all|every|everything|multiple)\b", t_low)
+    )
+
+    # Strip conversational wrapper words to see if the user named a specific meeting title
+    query = re.sub(
+        r"^(?:(?:please|can\s+you|could\s+you|i\s+want\s+you\s+to|hey\s+fixo)\s+)*"
+        r"(?:delete|remove|cancel|clear|unschedule|drop)\s+"
+        r"(?:the\s+|that\s+|this\s+|my\s+|both\s+|all\s+)?(?:scheduled\s+|recent\s+|new\s+|last\s+)?"
+        r"(?:calendar\s+events?|events?|meetings?|appointments?|calls?)?\s*"
+        r"(?:called|named|titled|about|for)?\s*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(
+        r"\b(?:from\s+(?:my\s+|the\s+)?calendar|on\s+(?:my\s+|the\s+)?calendar|that\s+we\s+(?:have\s+)?(?:scheduled|created|should\s+use)|both\s+that\s+we.*|today|tomorrow)\b",
+        "",
+        query,
+        flags=re.IGNORECASE,
+    ).strip(" ,.:;-?!'\"")
+
+    # Generic deictic words ("that", "it", "both") mean no specific title was given
+    if query.lower() in {"that", "this", "it", "them", "both", "all", "meeting", "meetings", "scheduled", "event", "events"}:
+        query = ""
+
+    if not query and not delete_all_recent and _recent_created_titles:
+        query = _recent_created_titles[-1]
+
+    safe_query = query.replace('"', '\\"').strip()
+    mode = "all_fixo" if delete_all_recent else ("by_query" if safe_query else "latest_fixo")
+
+    script = f'''
+    tell application "Calendar"
+        tell (first calendar whose writable is true)
+            set sumList to summary of every event
+            set descList to description of every event
+            set deletedNames to {{}}
+            set targetQuery to "{safe_query}"
+            set deleteMode to "{mode}"
+
+            repeat with i from (count of sumList) to 1 by -1
+                set evSum to (item i of sumList) as string
+                set evDesc to ""
+                try
+                    if (item i of descList) is not missing value then
+                        set evDesc to (item i of descList) as string
+                    end if
+                end try
+
+                set shouldDelete to false
+                if deleteMode is "all_fixo" then
+                    if evDesc contains "Scheduled by FixO" then
+                        set shouldDelete to true
+                    end if
+                else if deleteMode is "by_query" then
+                    ignoring case
+                        if evSum contains targetQuery then
+                            set shouldDelete to true
+                        end if
+                    end ignoring
+                else if deleteMode is "latest_fixo" then
+                    if evDesc contains "Scheduled by FixO" then
+                        set shouldDelete to true
+                    end if
+                end if
+
+                if shouldDelete then
+                    set end of deletedNames to evSum
+                    delete event i
+                    if deleteMode is "latest_fixo" then
+                        exit repeat
+                    end if
+                end if
+            end repeat
+
+            if (count of deletedNames) is 0 and deleteMode is "by_query" then
+                -- Fallback: if the user said "delete that meeting" with a slightly different phrasing,
+                -- remove the latest event created by FixO
+                repeat with i from (count of sumList) to 1 by -1
+                    set evSum to (item i of sumList) as string
+                    set evDesc to ""
+                    try
+                        if (item i of descList) is not missing value then
+                            set evDesc to (item i of descList) as string
+                        end if
+                    end try
+                    if evDesc contains "Scheduled by FixO" then
+                        set end of deletedNames to evSum
+                        delete event i
+                        exit repeat
+                    end if
+                end repeat
+            end if
+
+            if (count of deletedNames) is 0 then
+                return "NONE"
+            end if
+            set AppleScript's text item delimiters to "|||"
+            return (deletedNames as string)
+        end tell
+    end tell
+    '''
+    ok, stdout, _ = await run_applescript(script, timeout=10.0, bridge_name="calendar")
+    if ok and stdout and stdout.strip() != "NONE":
+        global _cache_time
+        _cache_time = 0
+        removed = [s.strip() for s in stdout.strip().split("|||") if s.strip()]
+        for r in removed:
+            if r in _recent_created_titles:
+                _recent_created_titles.remove(r)
+        if len(removed) == 1:
+            return {"success": True, "confirmation": f"Removed '{removed[0]}' from your calendar, sir."}
+        return {"success": True, "confirmation": f"Removed {len(removed)} scheduled events from your calendar, sir."}
+
+    return {"success": False, "confirmation": "I couldn't find a matching scheduled event to remove, sir."}
+
+
 

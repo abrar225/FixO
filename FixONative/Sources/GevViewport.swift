@@ -41,6 +41,7 @@ private let bridgeScript = """
 /// interrupting itself through its own speakers.
 final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
+    private var queue: [Data] = []
     private let onState: (Bool) -> Void
 
     init(onState: @escaping (Bool) -> Void) {
@@ -48,15 +49,40 @@ final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func play(base64Wav: String) {
-        guard let data = Data(base64Encoded: base64Wav),
-              let made = try? AVAudioPlayer(data: data) else { return }
-        player?.stop()          // superseded; its delegate callback is ignored
+        guard let data = Data(base64Encoded: base64Wav) else { return }
+        if let current = player, current.isPlaying {
+            queue.append(data)
+            return
+        }
+        startNext(data)
+    }
+
+    private func startNext(_ data: Data) {
+        guard let made = try? AVAudioPlayer(data: data) else {
+            playFromQueue()
+            return
+        }
         made.delegate = self
         player = made
-        if made.play() { onState(true) }
+        if made.play() {
+            onState(true)
+        } else {
+            playFromQueue()
+        }
+    }
+
+    private func playFromQueue() {
+        guard !queue.isEmpty else {
+            player = nil
+            onState(false)
+            return
+        }
+        let next = queue.removeFirst()
+        startNext(next)
     }
 
     func stop() {
+        queue.removeAll()
         guard let current = player else { return }
         player = nil
         current.stop()
@@ -64,11 +90,8 @@ final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        // Only the player still current may clear the state; a stopped-but-not-yet
-        // released one would otherwise report false after the next sentence began.
         guard player === self.player else { return }
-        self.player = nil
-        onState(false)
+        playFromQueue()
     }
 }
 
@@ -349,6 +372,16 @@ final class GevViewport: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         case "barge_in":
             // The daemon heard you over the top of FixO's own voice.
             speech.stop()
+        case "status":
+            if let state = obj["state"] as? String {
+                if state == "listening" || state == "thinking" || state == "speaking" {
+                    ScreenGlowManager.shared.activate()
+                } else if state == "idle" {
+                    if !(AppDelegate.shared?.manualGlowActive ?? false) {
+                        ScreenGlowManager.shared.deactivate()
+                    }
+                }
+            }
         default:
             break
         }

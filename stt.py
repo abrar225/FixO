@@ -28,6 +28,9 @@ log = logging.getLogger("fixo.stt")
 HELPERS_DIR = Path(__file__).parent / "helpers"
 EAR_SRC = HELPERS_DIR / "fixo_ear.swift"
 EAR_BIN = HELPERS_DIR / "fixo_ear"
+# The transcriber's stderr used to go to DEVNULL, so the one process that decides
+# what FixO *heard* was the one process that could not be audited.
+EAR_LOG = Path(__file__).parent / "data" / "logs" / "fixo_ear.log"
 
 EAR_SAMPLE_RATE = 16000
 EAR_CHUNK_BYTES = 1280  # 40 ms of s16le mono
@@ -82,6 +85,7 @@ class EarDaemon:
         self._state = "stopped"  # stopped | starting | running | restarting | disabled
         self._crashes: list[float] = []
         self._stopping = False
+        self._stderr_handle = None
 
     @property
     def state(self) -> str:
@@ -103,13 +107,20 @@ class EarDaemon:
         binary = await asyncio.to_thread(ensure_binary)
         self._stopping = False
         self._state = "starting"
+        EAR_LOG.parent.mkdir(parents=True, exist_ok=True)
+        if self._stderr_handle:
+            try:
+                self._stderr_handle.close()
+            except Exception:
+                pass
+        self._stderr_handle = open(EAR_LOG, "ab")
         self._proc = await asyncio.create_subprocess_exec(
             str(binary), "stream",
             "--locale", self.locale,
             "--silence-ms", str(self.silence_ms),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=self._stderr_handle,
         )
         self._reader = asyncio.create_task(self._read_loop())
         ready = await self._await_ready()
@@ -166,6 +177,12 @@ class EarDaemon:
                     pass
         if self._reader:
             self._reader.cancel()
+        if self._stderr_handle:
+            try:
+                self._stderr_handle.close()
+            except Exception:
+                pass
+            self._stderr_handle = None
         self._state = "stopped"
         self._proc = None
 
@@ -186,7 +203,7 @@ class EarDaemon:
                 continue
             await self._queue.put(evt)
         code = proc.returncode
-        if not self._stopping:
+        if not self._stopping and code not in (0, -2, -15):
             log.warning("fixo_ear exited unexpectedly (code=%s)", code)
             self._handle_crash()
 
@@ -221,8 +238,8 @@ class EarDaemon:
 WAKE_MODEL_DIR = Path(__file__).parent / "data" / "models" / "wakeword"
 WAKE_MODEL_FILE = os.getenv("FIXO_WAKE_MODEL", "hey_fixo_v0.1.onnx")
 VAD_MODEL_PATH = Path(__file__).parent / "data" / "models" / "vad" / "silero_vad.onnx"
-WAKE_THRESHOLD = float(os.getenv("FIXO_WAKE_THRESHOLD", "0.65"))
-WAKE_DEBOUNCE = int(os.getenv("FIXO_WAKE_DEBOUNCE", "3"))
+WAKE_THRESHOLD = float(os.getenv("FIXO_WAKE_THRESHOLD", "0.82"))
+WAKE_DEBOUNCE = int(os.getenv("FIXO_WAKE_DEBOUNCE", "4"))
 _WAKE_FRAME_SAMPLES = 1280  # 80 ms @ 16 kHz — openWakeWord's native window
 
 

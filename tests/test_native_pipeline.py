@@ -202,6 +202,11 @@ def test_fastapi_health_and_status():
         assert resp_status.status_code == 200
         status_data = resp_status.json()
         assert status_data["status"] == "running"
+        assert status_data["state"] in {"idle", "listening", "thinking", "speaking"}
+        assert isinstance(status_data["last_reply"], str)
+        assert isinstance(status_data["active_project"], str)
+        assert isinstance(status_data["active_watch_count"], int)
+        assert isinstance(status_data["uptime_s"], int)
 
 
 def test_fastapi_terminal_endpoint_firewall():

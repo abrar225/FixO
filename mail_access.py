@@ -21,25 +21,52 @@ from applescript import app_is_running, run_applescript
 MAIL_APP_NAME = "Mail"
 
 
+class MailReadError(RuntimeError):
+    """The inbox was not read. An empty inbox is a normal list, not this error."""
+
+
 async def mail_is_open() -> bool:
     """Whether Mail is already running. Never launches it."""
     return await app_is_running(MAIL_APP_NAME)
 
 
-async def _run_mail_script(script: str, timeout: float = 8.0) -> str:
+async def _launch_mail() -> None:
+    """Open Mail when a voice read asked for it. `open -a Mail` does not send anything."""
+    if await mail_is_open():
+        return
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "open", "-a", "Mail",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        await asyncio.sleep(0.4)
+    except Exception as exc:
+        log.debug("Could not launch Mail: %s", exc)
+
+
+async def _run_mail_script(script: str, timeout: float = 8.0, allow_launch: bool = False) -> str:
     """
     Run an AppleScript against Mail.app and return output.
 
     Guarded, because `tell application "Mail"` launches Mail if it is closed.
-    Every function in this module is a read, and reading someone's inbox should
-    not pop open their mail client and leave it there. Ask for the app by name
-    and it opens like any other app.
+    A read launches Mail only when the voice handler passes allow_launch.
+    This module stays read-only: nothing here sends, moves, or deletes mail.
     """
     if not await mail_is_open():
-        log.info("Mail is closed; not launching it to read. Ask to open Mail first.")
-        return ""
+        if not allow_launch:
+            log.info("Mail is closed; not launching it to read. Ask to open Mail first.")
+            return ""
+        await _launch_mail()
+        if not await mail_is_open():
+            raise MailReadError("I could not read Mail, sir.")
     ok, stdout, stderr = await run_applescript(script, timeout=timeout, bridge_name="mail")
-    return stdout if ok else ""
+    if not ok:
+        if allow_launch:
+            raise MailReadError("I could not read Mail, sir.")
+        return ""
+    return stdout or ""
 
 
 async def get_accounts() -> list[str]:
@@ -145,8 +172,8 @@ end tell
     return messages
 
 
-async def get_unread_messages(count: int = 10) -> list[dict]:
-    """Get unread messages from unified inbox."""
+async def get_unread_messages(count: int = 10, allow_launch: bool = False) -> list[dict]:
+    """Get unread messages from unified inbox. Launch Mail only for a voice read."""
     script = f"""
 tell application "Mail"
     set allMsgs to messages of inbox whose read status is false
@@ -173,7 +200,7 @@ tell application "Mail"
     return output
 end tell
 """
-    raw = await _run_mail_script(script, timeout=20)
+    raw = await _run_mail_script(script, timeout=20, allow_launch=allow_launch)
     if not raw:
         return []
 

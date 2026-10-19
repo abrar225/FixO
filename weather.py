@@ -96,11 +96,25 @@ async def fetch_live_weather(query: str = "") -> str:
             "precipitation,rain,weather_code,wind_speed_10m"
             "&hourly=precipitation_probability&temperature_unit=celsius&forecast_days=1"
         )
-        async with httpx.AsyncClient(timeout=5.0) as http:
-            resp = await http.get(url)
-            if resp.status_code != 200:
-                raise RuntimeError(f"open-meteo answered {resp.status_code}")
-            data = resp.json()
+        last_exc = None
+        data = None
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=4.0) as http:
+                    resp = await http.get(url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        break
+                    last_exc = RuntimeError(f"open-meteo answered {resp.status_code}")
+            except Exception as e:
+                last_exc = e
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+
+        if not data:
+            if _weather_cache:
+                return _weather_cache
+            raise last_exc or RuntimeError("Weather service unreachable")
 
         curr = data.get("current", {})
         hourly = data.get("hourly", {})
@@ -130,6 +144,8 @@ async def fetch_live_weather(query: str = "") -> str:
         _weather_cache, _weather_cached_at = line, now
         return line
     except Exception as exc:
+        if _weather_cache:
+            return _weather_cache
         # No invented reading. A wrong temperature said confidently is worse
         # than no temperature.
         log.warning("Live weather fetch failed: %s", exc)

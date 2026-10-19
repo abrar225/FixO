@@ -15,7 +15,8 @@ import shlex
 import shutil
 import time
 from pathlib import Path
-from urllib.parse import quote
+import urllib.parse
+from urllib.parse import quote, urlparse, parse_qs
 
 import httpx
 
@@ -819,26 +820,72 @@ async def firecrawl_scrape(url: str, prompt: str = "") -> dict:
         clean_url = f"https://{clean_url}"
 
     try:
-        async with aiohttp.ClientSession() as session:
-            payload = {"url": clean_url, "formats": ["markdown"]}
-            if prompt:
-                payload["extract"] = {"prompt": prompt}
-            async with session.post(
+        payload = {"url": clean_url, "formats": ["markdown"]}
+        if prompt:
+            payload["extract"] = {"prompt": prompt}
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
                 "https://api.firecrawl.dev/v1/scrape",
                 json=payload,
                 headers={"Authorization": f"Bearer {api_key}"},
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    markdown = data.get("data", {}).get("markdown", "")
-                    title = data.get("data", {}).get("metadata", {}).get("title", clean_url)
-                    summary = markdown[:300].strip() if markdown else "Content retrieved."
-                    return {"success": True, "confirmation": f"Retrieved {title}: {summary}"}
-                else:
-                    return {"success": False, "confirmation": f"Firecrawl returned status {resp.status}, sir."}
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                markdown = data.get("data", {}).get("markdown", "")
+                title = data.get("data", {}).get("metadata", {}).get("title", clean_url)
+                summary = markdown[:300].strip() if markdown else "Content retrieved."
+                return {"success": True, "confirmation": f"Retrieved {title}: {summary}"}
+            else:
+                return {"success": False, "confirmation": f"Firecrawl returned status {resp.status_code}, sir."}
     except Exception as e:
         return {"success": False, "confirmation": f"Firecrawl scrape failed: {e}"}
+
+
+def _flight_endpoints(target: str) -> tuple[str, str]:
+    """Origin and destination, or two empty strings when either city is missing.
+
+    A one-city request used to invent an origin. The caller asks instead.
+    """
+    text = " ".join((target or "").split()).strip(" .")
+    if not text:
+        return "", ""
+
+    _INVALID_CITIES = {"mukashup", "muka shop", "look up", "flights", "the flights", "flight", "best flights"}
+
+    # Strip leading noise words like "flights from", "flights", etc.
+    text = re.sub(r"^(?:(?:the|a|an|best|cheap)?\s*flights?\s+)+", "", text, flags=re.IGNORECASE).strip()
+
+    to_match = re.search(
+        r"^(?:from\s+)?(?P<orig>.+?)\s+to\s+(?P<dest>.+)$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if to_match:
+        orig = re.sub(
+            r"^(?:(?:from|the|a|an|book|search|find|check)\s+)+",
+            "",
+            to_match.group("orig"),
+            flags=re.IGNORECASE,
+        ).strip()
+        dest = to_match.group("dest").strip()
+        if orig.lower() in _INVALID_CITIES or dest.lower() in _INVALID_CITIES:
+            return "", ""
+        return (orig, dest) if orig and dest else ("", "")
+
+    from_match = re.search(r"^(?P<dest>.+?)\s+from\s+(?P<orig>.+)$", text, flags=re.IGNORECASE)
+    if from_match:
+        dest = re.sub(
+            r"^(?:(?:the|a|an|flights?|to)\s+)+",
+            "",
+            from_match.group("dest"),
+            flags=re.IGNORECASE,
+        ).strip()
+        orig = from_match.group("orig").strip()
+        if orig.lower() in _INVALID_CITIES or dest.lower() in _INVALID_CITIES:
+            return "", ""
+        return (orig, dest) if orig and dest else ("", "")
+
+    return "", ""
 
 
 async def execute_action(intent: dict, projects: list = None) -> dict:
@@ -926,17 +973,15 @@ async def execute_action(intent: dict, projects: list = None) -> dict:
         return result
 
     elif action == "flights":
+        orig, dest = _flight_endpoints(target)
+        if not orig or not dest:
+            return {
+                "success": False,
+                "confirmation": "Which cities, sir?",
+                "needs_slot": True,
+                "project_dir": None,
+            }
         from flights import search_flights
-        orig = "Himmatnagar, Gujarat"
-        dest = target
-        if " from " in target.lower():
-            parts = target.lower().split(" from ")
-            dest = parts[0].replace("to ", "").strip()
-            orig = parts[1].strip()
-        elif " to " in target.lower():
-            parts = target.lower().split(" to ")
-            orig = parts[0].replace("from ", "").strip() or orig
-            dest = parts[1].strip()
         f_res = await search_flights(orig, dest)
         return {
             "success": True,
@@ -948,7 +993,9 @@ async def execute_action(intent: dict, projects: list = None) -> dict:
         }
 
     elif action == "browse":
-        target_clean = target.strip().strip('"').strip("'")
+        first_line = (target or "").splitlines()[0].strip() if target else ""
+        first_line = re.sub(r"^(?:query|url|target|q|search)\s*(?:=|:|\s+['\"])", "", first_line, flags=re.IGNORECASE).strip()
+        target_clean = first_line.strip().strip('"').strip("'")
         target_lower = target_clean.lower()
 
         # Check browser specified
@@ -968,6 +1015,12 @@ async def execute_action(intent: dict, projects: list = None) -> dict:
             browser = "safari"
         elif "firefox" in target_lower:
             browser = "firefox"
+
+        if not target_clean:
+            result = await open_browser("https://www.google.com", browser)
+            result["confirmation"] = f"Opening {browser.title()}, sir."
+            result["project_dir"] = None
+            return result
 
         # Check if query is a web service like "Google Meet"
         matched_url = None

@@ -83,16 +83,17 @@ end tell
 
 
 async def take_screenshot(display_only: bool = True) -> str | None:
-    """Take a screenshot and return base64-encoded PNG.
+    """Take a screenshot and return base64-encoded image (JPEG-compressed for fast vision).
 
     Args:
         display_only: If True, capture main display only. If False, all displays.
 
     Returns:
-        Base64-encoded PNG string, or None on failure.
+        Base64-encoded image string, or None on failure.
     """
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         tmp_path = f.name
+    jpg_path = tmp_path[:-4] + ".jpg"
 
     try:
         cmd = ["screencapture", "-x"]  # -x = no sound
@@ -111,8 +112,22 @@ async def take_screenshot(display_only: bool = True) -> str | None:
             log.warning("Screenshot capture failed")
             return None
 
-        data = Path(tmp_path).read_bytes()
-        log.info(f"Screenshot captured: {len(data)} bytes")
+        # Downscale & JPEG-compress via macOS sips (~1.2MB PNG -> ~90KB JPEG) so
+        # cloud/OmniRoute vision calls complete in ~1.5s instead of timing out.
+        try:
+            sips = await asyncio.create_subprocess_exec(
+                "sips", "-Z", "1280", "-s", "format", "jpeg",
+                "-s", "formatOptions", "72", tmp_path, "--out", jpg_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(sips.communicate(), timeout=5)
+        except Exception:
+            pass
+
+        chosen = Path(jpg_path) if Path(jpg_path).exists() else Path(tmp_path)
+        data = chosen.read_bytes()
+        log.info(f"Screenshot captured: {len(data)} bytes ({chosen.suffix})")
         return base64.b64encode(data).decode()
 
     except asyncio.TimeoutError:
@@ -122,10 +137,11 @@ async def take_screenshot(display_only: bool = True) -> str | None:
         log.warning(f"Screenshot error: {e}")
         return None
     finally:
-        try:
-            Path(tmp_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+        for p in (tmp_path, jpg_path):
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 async def save_screenshot_to_desktop(filename: str = "") -> dict:
@@ -152,89 +168,108 @@ async def save_screenshot_to_desktop(filename: str = "") -> dict:
     return {"success": False, "path": None, "confirmation": "Could not capture screenshot, sir."}
 
 
-async def describe_screen(brain) -> str:
-    """Describe what's on the user's screen using the Hybrid Brain."""
-    use_local = os.getenv("USE_LOCAL_BRAIN", "false").lower() == "true"
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+VISION_BUDGET_S = 4.0
 
-    # If cloud vision is explicitly available and not local mode, try screenshot + vision
-    if not use_local and gemini_key:
-        screenshot_b64 = await take_screenshot()
-        if screenshot_b64:
-            try:
-                system = (
-                    "You are FixO — an elite AI voice assistant. "
-                    "Analyze this screenshot and describe what is on the screen in 1-2 concise, elegant sentences. "
-                    "Address the user as sir. Never output thinking or markdown."
-                )
-                response = await brain.generate(
-                    system=system,
-                    max_tokens=200,
-                    messages=[{
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "What's on my screen right now?",
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/png;base64,{screenshot_b64}"
-                                },
-                            },
-                        ],
-                    }],
-                )
-                return response.choices[0].message.content
-            except Exception as e:
-                log.warning(f"Vision call failed, falling back to window list: {e}")
 
-    # Fallback / Local mode: get window list and have local LLM summarize
-    windows = await get_active_windows()
+async def _vision_attempt(brain, prompt_text: str, screenshot_b64: str, mime: str) -> str:
+    system = (
+        "You are FixO — a British butler and macOS assistant. "
+        "Analyze this screenshot and directly answer the user's request in 1-2 concise, spoken sentences. "
+        "Address the user as sir. Never output thinking or markdown."
+    )
+    response = await brain.generate(
+        system=system,
+        max_tokens=200,
+        has_images=True,
+        messages=[{
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": prompt_text,
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{mime};base64,{screenshot_b64}"
+                    },
+                },
+            ],
+        }],
+    )
+    return response.choices[0].message.content
+
+
+async def _fast_screen_fallback(user_goal: str, brain=None, cloud_down: bool = False) -> str:
+    """Fail-fast fallback: gather active windows & native OCR coordinate maps in <500ms."""
+    from screen_pilot import scan_screen_elements
+
+    windows: list[dict] = []
+    ocr_elements: list[dict] = []
+    try:
+        windows_task = asyncio.create_task(get_active_windows())
+        ocr_task = asyncio.create_task(scan_screen_elements())
+        done, pending = await asyncio.wait([windows_task, ocr_task], timeout=0.45)
+        for p in pending:
+            p.cancel()
+        if windows_task in done and not windows_task.cancelled() and windows_task.exception() is None:
+            windows = windows_task.result() or []
+        if ocr_task in done and not ocr_task.cancelled() and ocr_task.exception() is None:
+            ocr_elements = ocr_task.result() or []
+    except Exception as exc:
+        log.debug("Fast fallback gather error: %s", exc)
+
+    active = next((w for w in windows if w.get("frontmost")), None)
+    active_summary = f"focused on {active['app']}: {active['title']}" if active else ""
+
+    interactive_labels = [el["text"] for el in ocr_elements if len(el.get("text", "")) > 2][:5]
+    label_summary = f"with visible options {', '.join(repr(l) for l in interactive_labels)}" if interactive_labels else ""
+
+    lead = "From your active windows and screen labels, sir: "
+    if active_summary and label_summary:
+        return f"{lead}You are currently {active_summary}, {label_summary}."
+    elif active_summary:
+        return f"{lead}You are currently {active_summary}."
+    elif label_summary:
+        return f"{lead}On your display I can see {label_summary}."
+
+    if windows:
+        return f"You have {len(windows)} open windows on your display, sir."
+
     apps = await get_running_apps()
-
-    if not windows and not apps:
-        return "I wasn't able to see your screen, sir. Screen recording permission may be needed."
-
-    # Build a text description for LLM to summarize
-    context_parts = []
-    if windows:
-        for w in windows:
-            marker = " (ACTIVE)" if w["frontmost"] else ""
-            context_parts.append(f"{w['app']}: {w['title']}{marker}")
-
     if apps:
-        window_apps = set(w["app"] for w in windows) if windows else set()
-        bg_apps = [a for a in apps if a not in window_apps]
-        if bg_apps:
-            context_parts.append(f"Background apps: {', '.join(bg_apps)}")
+        return f"Running applications on your display: {', '.join(apps[:6])}, sir."
 
-    if context_parts:
+    return "I wasn't able to see your screen, sir. Screen recording permission may be needed."
+
+
+async def describe_screen(brain, user_query: str = "") -> str:
+    """Describe what's on the user's screen or answer their question about it using the Hybrid Brain."""
+    use_local = os.getenv("USE_LOCAL_BRAIN", "false").lower() == "true"
+    prompt_text = (user_query or "").strip() or "What's on my screen right now?"
+
+    vision_possible = bool(os.getenv("OMNIROUTE_API_KEY", "").strip())
+    cloud_down = not getattr(brain, "cloud_up", lambda: True)()
+
+    # If cloud vision is available and not local mode, try screenshot + vision with strict budget
+    if not use_local and vision_possible and not cloud_down:
         try:
-            system = (
-                "You are FixO — an elite AI voice assistant. "
-                "Summarize what the user is working on based on the open windows and apps in 1-2 concise sentences. "
-                "Address the user as sir. Do not output markdown or thinking traces."
+            screenshot_b64 = await asyncio.wait_for(take_screenshot(), timeout=1.5)
+            if screenshot_b64:
+                mime = "image/jpeg" if screenshot_b64.startswith("/9j/") else "image/png"
+                return await asyncio.wait_for(
+                    _vision_attempt(brain, prompt_text, screenshot_b64, mime),
+                    timeout=VISION_BUDGET_S,
+                )
+        except (asyncio.TimeoutError, Exception) as e:
+            log.warning(
+                "Vision call failed or timed out (budget %.1fs); failing fast to local OCR / windows: %s",
+                VISION_BUDGET_S,
+                e,
             )
-            response = await brain.generate(
-                system=system,
-                max_tokens=100,
-                messages=[{"role": "user", "content": "Open windows:\n" + "\n".join(context_parts)}],
-            )
-            return response.choices[0].message.content
-        except Exception as e:
-            log.warning(f"Screen text summary generation failed: {e}")
 
-    # Raw fallback
-    if windows:
-        active = next((w for w in windows if w["frontmost"]), None)
-        result = f"You have {len(windows)} windows open across {len(set(w['app'] for w in windows))} apps."
-        if active:
-            result += f" Currently focused on {active['app']}: {active['title']}."
-        return result
-
-    return f"Running apps: {', '.join(apps)}. Couldn't read window titles, sir."
+    # Fail-fast fallback (<500ms) to OCR coordinate maps and active window titles
+    return await _fast_screen_fallback(prompt_text, brain=brain, cloud_down=cloud_down)
 
 
 def format_windows_for_context(windows: list[dict]) -> str:

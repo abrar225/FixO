@@ -13,41 +13,76 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import wave
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
 from app.core.config import settings
 
 log = logging.getLogger("fixo.tts_worker")
+logging.getLogger("phonemizer").setLevel(logging.ERROR)
 
-# Shared ProcessPoolExecutor across the daemon
-_executor: Optional[ProcessPoolExecutor] = None
+# Shared ThreadPoolExecutor across the daemon (ONNX C++ runtime & `say` subprocess both release GIL,
+# and threads never leak POSIX semaphores on SIGINT/Ctrl+C shutdown).
+_executor: Optional[ThreadPoolExecutor] = None
+_kokoro_lock = threading.Lock()
 
 # Worker-local Kokoro model cache
 _worker_kokoro = None
 _worker_kokoro_failed = False
 
 
-def _get_executor() -> ProcessPoolExecutor:
+def _get_executor() -> ThreadPoolExecutor:
     global _executor
     if _executor is None:
-        _executor = ProcessPoolExecutor(max_workers=2)
+        _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fixo_tts")
     return _executor
+
+
+def shutdown_tts_executor() -> None:
+    """Cleanly shut down the TTS executor."""
+    global _executor
+    if _executor is not None:
+        try:
+            _executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        _executor = None
 
 
 def _sanitize_for_tts(text: str) -> str:
     """Sanitize text for speech synthesis."""
-    clean = text
-    clean = re.sub(r"\[(?:ACTION|action|TOOL|tool|EXEC|exec):.*?\]", "", clean)
+    clean = text or ""
+    # Strip any action tags (including spaces or arguments inside brackets)
+    clean = re.sub(r"\[\s*(?:ACTION|TOOL|EXEC)\s*:[^\]]*\]", "", clean, flags=re.IGNORECASE)
+    # Strip leaked JSON parameter assignments (e.g. layers=[{"id":"satellites"}] scope={"auto":true})
+    clean = re.sub(r"\b[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*(?:\[[^\]]*\]|\{[^\}]*\})", "", clean)
     clean = re.sub(r"https?://\S+", "", clean)
     clean = re.sub(r"```[\s\S]*?```", "code omitted", clean)
+    # Normalize Unicode typography (non-breaking hyphens, em/en-dashes, narrow spaces, arrows)
+    clean = (
+        clean.replace("\u2010", "-")
+        .replace("\u2011", "-")
+        .replace("\u2012", " - ")
+        .replace("\u2013", " to ")
+        .replace("\u2014", ", ")
+        .replace("\u202f", " ")
+        .replace("\u00a0", " ")
+        .replace("\u2192", " to ")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace(";", ",")
+    )
+    clean = re.sub(r"([.!?])([A-Z])", r"\1 \2", clean)
     clean = re.sub(r"(\d+)\.(\d+)\s*°?C", r"\1 point \2 degrees Celsius", clean)
     clean = re.sub(r"(\d+)\.(\d+)\s*°?F", r"\1 point \2 degrees Fahrenheit", clean)
     clean = re.sub(r"(\d+)\.(\d+)", r"\1 point \2", clean)
     clean = clean.replace("°C", " degrees Celsius").replace("°F", " degrees Fahrenheit").replace("%", " percent")
-    clean = re.sub(r"[\*\_~`#\[\]\(\)]", " ", clean)
+    clean = re.sub(r"[\*\_~`#\[\]\(\)\|]", " ", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean or "Task complete, sir."
 
@@ -89,44 +124,45 @@ def _synthesize_blocking(text: str, voice: str = "bm_george", speed: float = 1.0
 
     # Attempt Kokoro synthesis if model files are present
     if kokoro_model_path.exists() and kokoro_voices_path.exists() and not _worker_kokoro_failed:
-        if _worker_kokoro is None:
-            try:
-                import numpy as np
-                import onnxruntime as ort
-                from kokoro_onnx import Kokoro
+        with _kokoro_lock:
+            if _worker_kokoro is None and not _worker_kokoro_failed:
+                try:
+                    import numpy as np
+                    import onnxruntime as ort
+                    from kokoro_onnx import Kokoro
 
-                ort.set_default_logger_severity(3)
+                    ort.set_default_logger_severity(3)
 
-                class _SpeedFloatSession:
-                    def __init__(self, inner):
-                        self._inner = inner
+                    class _SpeedFloatSession:
+                        def __init__(self, inner):
+                            self._inner = inner
 
-                    def __getattr__(self, item):
-                        return getattr(self._inner, item)
+                        def __getattr__(self, item):
+                            return getattr(self._inner, item)
 
-                    def run(self, output_names, input_feed, *a, **kw):
-                        if input_feed and "speed" in input_feed:
-                            input_feed["speed"] = np.asarray(input_feed["speed"], dtype=np.float32)
-                        return self._inner.run(output_names, input_feed, *a, **kw)
+                        def run(self, output_names, input_feed, *a, **kw):
+                            if input_feed and "speed" in input_feed:
+                                input_feed["speed"] = np.asarray(input_feed["speed"], dtype=np.float32)
+                            return self._inner.run(output_names, input_feed, *a, **kw)
 
-                    @property
-                    def _model_path(self):
-                        return self._inner._model_path
+                        @property
+                        def _model_path(self):
+                            return self._inner._model_path
 
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = 2
-                opts.inter_op_num_threads = 1
-                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    opts = ort.SessionOptions()
+                    opts.intra_op_num_threads = 2
+                    opts.inter_op_num_threads = 1
+                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-                raw = ort.InferenceSession(
-                    str(kokoro_model_path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
-                _worker_kokoro = Kokoro.from_session(_SpeedFloatSession(raw), str(kokoro_voices_path))
-            except Exception as e:
-                _worker_kokoro_failed = True
-                log.warning(f"Worker process failed to load Kokoro: {e}")
+                    raw = ort.InferenceSession(
+                        str(kokoro_model_path),
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                    _worker_kokoro = Kokoro.from_session(_SpeedFloatSession(raw), str(kokoro_voices_path))
+                except Exception as e:
+                    _worker_kokoro_failed = True
+                    log.warning(f"Worker thread failed to load Kokoro: {e}")
 
         if _worker_kokoro is not None:
             try:

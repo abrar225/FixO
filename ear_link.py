@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import logging
+import re
 import time
 from typing import Awaitable, Callable, Optional
 
@@ -34,7 +35,49 @@ EAR_SAMPLE_RATE = 16_000
 PREROLL_BYTES = 4 * EAR_SAMPLE_RATE * 2
 # How long the ear stays hot after a wake word, so "hey fixo, zoom in" arrives
 # as one utterance rather than a wake word and a dropped command.
-WAKE_CAPTURE_S = 6.0
+WAKE_CAPTURE_S = 10.0
+
+_WAKE_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|hello|ok|okay|yo)[\s,.:;!-]+)?(?:fixo|fix\s*off|fix\s*oh|fix\s*on|fix\s*ow|fix\s*so|fixos|(?:you\s+)?think\s*so)\b[\s,.:;!?-]*",
+    re.IGNORECASE,
+)
+_BARE_WAKE_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|hello|ok|okay|yo)[\s,.:;!-]+)?(?:fix|fixo|fix\s*off|fix\s*oh|fix\s*on|fix\s*ow|fix\s*so|fixos|(?:you\s+)?think\s*so|jarvis)[\s,.:;!?-]*$",
+    re.IGNORECASE,
+)
+_MID_FIXO_RE = re.compile(
+    r"\b(?:fix\s+off|fix\s+oh|fix\s+so|fix\s+or|fixow|(?:you\s+)?think\s+so)\b",
+    re.IGNORECASE,
+)
+
+
+def clean_wake_transcript(text: str) -> tuple[bool, str]:
+    """
+    Strip leading wake-word variants ('Hey, fix off.', 'Hey FixO,') and normalize
+    phonetic misrecognitions of 'FixO' from macOS SpeechAnalyzer.
+
+    Returns (was_wake_uttered, remaining_command).
+    If `was_wake_uttered` is True and `remaining_command` is empty, the user only
+    spoke the wake word and is about to speak the command.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False, ""
+    if _BARE_WAKE_RE.match(raw):
+        return True, ""
+    m = _WAKE_PREFIX_RE.match(raw)
+    if m:
+        rest = raw[m.end():].strip(" ,.:;!?-")
+        rest = _MID_FIXO_RE.sub("FixO", rest)
+        return True, rest
+    return False, _MID_FIXO_RE.sub("FixO", raw)
+
+
+def is_bare_wake(text: str) -> tuple[bool, str]:
+    """Return (True, '') when `text` is solely a wake word with no command."""
+    was_wake, rest = clean_wake_transcript(text)
+    return (was_wake and not rest), rest
+
 
 TranscriptCallback = Callable[[str], Awaitable[None]]
 WakeCallback = Callable[[], Awaitable[None]]
@@ -59,11 +102,13 @@ class BargeGate:
     single utterance cannot flood the client with stop commands.
     """
 
-    def __init__(self, grace_s: float = 0.4, clock=time.monotonic) -> None:
+    def __init__(self, grace_s: float = 0.4, tail_s: float = 0.35, clock=time.monotonic) -> None:
         self.grace_s = grace_s
+        self.tail_s = tail_s
         self._clock = clock
         self.playing = False
         self._since = 0.0
+        self._stopped_at = -999.0
 
     def note_playback_start(self) -> None:
         self.playing = True
@@ -71,6 +116,13 @@ class BargeGate:
 
     def note_playback_stop(self) -> None:
         self.playing = False
+        self._stopped_at = self._clock()
+
+    def should_mute_ear(self) -> bool:
+        """True while speaker audio is playing or within the post-playback room-reverb tail."""
+        if self.playing:
+            return True
+        return (self._clock() - self._stopped_at) < self.tail_s
 
     def note_onset(self) -> bool:
         if not self.playing:
@@ -89,14 +141,15 @@ class EarLink:
         on_transcript: Optional[TranscriptCallback] = None,
         on_wake: Optional[WakeCallback] = None,
         on_speech_onset: Optional[OnsetCallback] = None,
-        locale: str = "en-GB",
+        locale: Optional[str] = None,
         silence_ms: int = 600,
         gate_stt_on_wake: bool = False,
     ) -> None:
+        import os
         self.on_transcript = on_transcript
         self.on_wake = on_wake
         self.on_speech_onset = on_speech_onset
-        self.locale = locale
+        self.locale = locale or os.getenv("FIXO_EAR_LOCALE", "en-US")
         self.silence_ms = silence_ms
         self.gate_stt_on_wake = gate_stt_on_wake
 
@@ -132,8 +185,11 @@ class EarLink:
 
         try:
             self.wake = stt.WakeWordDetector()
+            if hasattr(self.wake, "_load"):
+                await asyncio.to_thread(self.wake._load)
         except Exception as exc:
             log.info("Wake-word engine unavailable: %s", exc)
+            self.wake = None
         if self.gate_stt_on_wake and self.wake is None:
             # Gating on a wake word that cannot be detected would leave the ear
             # cold forever. Better to listen to everything than to hear nothing.
@@ -142,8 +198,11 @@ class EarLink:
             self.gate_stt_on_wake = False
         try:
             self.vad = stt.SileroVad()
+            if hasattr(self.vad, "_load"):
+                await asyncio.to_thread(self.vad._load)
         except Exception as exc:
             log.info("VAD gate unavailable: %s", exc)
+            self.vad = None
 
         self._pump = asyncio.create_task(self._drain())
         log.info("Ear linked (locale=%s, wake gate=%s)", self.locale,
@@ -181,7 +240,7 @@ class EarLink:
 
         awake = time.time() < self._awake_until
 
-        if self.wake is not None:
+        if self.gate_stt_on_wake and self.wake is not None:
             try:
                 if self.wake.feed(pcm):
                     await self._wake_hit()
@@ -224,7 +283,8 @@ class EarLink:
     # ── transcripts ──────────────────────────────────────────────────────────
 
     async def _drain(self) -> None:
-        """Turn daemon events into transcript callbacks."""
+        """Turn daemon events into transcript callbacks, applying Laya-MLX filtering and disambiguation."""
+        from laya_router import filter_and_disambiguate
         assert self.daemon is not None
         try:
             async for evt in self.daemon.events():
@@ -234,9 +294,31 @@ class EarLink:
                     continue
                 if kind != "utterance_end":
                     continue
-                text = (evt.get("text") or "").strip()
-                if not text:
+                raw_text = (evt.get("text") or "").strip()
+                if not raw_text:
                     continue
+                was_wake, text = clean_wake_transcript(raw_text)
+                if was_wake and not text:
+                    # User just said "Hey FixO" and paused to speak their command.
+                    # Keep the ear hot for WAKE_CAPTURE_S instead of closing it!
+                    log.info("Wake phrase heard (%r); keeping ear open for %.0fs", raw_text, WAKE_CAPTURE_S)
+                    self._awake_until = time.time() + WAKE_CAPTURE_S
+                    if self.on_wake:
+                        await self.on_wake()
+                    continue
+
+                avg_conf = evt.get("avg_conf")
+                min_conf = evt.get("min_conf")
+                words = evt.get("words") if isinstance(evt.get("words"), list) else None
+                is_valid, text = await filter_and_disambiguate(
+                    text,
+                    avg_conf=float(avg_conf) if isinstance(avg_conf, (int, float)) else None,
+                    min_conf=float(min_conf) if isinstance(min_conf, (int, float)) else None,
+                    words=words,
+                )
+                if not is_valid or not text:
+                    continue
+
                 self.utterances += 1
                 self._awake_until = 0.0
                 log.info("Heard: %s", text)
@@ -249,3 +331,4 @@ class EarLink:
             raise
         except Exception:
             log.exception("ear event pump died")
+

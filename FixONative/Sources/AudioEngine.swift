@@ -6,8 +6,25 @@ public final class NativeAudioEngine {
     private let audioEngine = AVAudioEngine()
     public var onBufferReceived: ((Data) -> Void)?
     private var reportedSignal = false
+    private var isCapturing = false
+    private var configObserver: NSObjectProtocol?
+    private var restartWorkItem: DispatchWorkItem?
 
-    public init() {}
+    public init() {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     /// TCC's answer as a word. This is why the app is a bundle: an unbundled
     /// binary is never asked, and capture then yields silence that looks like a
@@ -28,9 +45,36 @@ public final class NativeAudioEngine {
         }
     }
 
+    private func handleConfigurationChange() {
+        guard isCapturing else { return }
+        restartWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isCapturing, !self.audioEngine.isRunning else { return }
+            NSLog("[Audio] Engine stopped after hardware configuration change; restarting microphone tap...")
+            self.audioEngine.inputNode.removeTap(onBus: 0)
+            self.reportedSignal = false
+            do {
+                try self.installAndStartTap()
+                NSLog("[Audio] Microphone tap recovered after device change.")
+            } catch {
+                NSLog("[Audio] Failed to restart microphone tap after device change: \(error)")
+            }
+        }
+        restartWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+    }
+
     public func startCapture() throws {
+        isCapturing = true
+        try installAndStartTap()
+    }
+
+    private func installAndStartTap() throws {
         let inputNode = audioEngine.inputNode
         let nativeFormat = inputNode.outputFormat(forBus: 0)
+        guard nativeFormat.sampleRate > 0, nativeFormat.channelCount > 0 else {
+            throw NSError(domain: "FixOAudio", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid input format"])
+        }
 
         // 16kHz, 16-bit, Single-Channel Mono Format
         guard let targetFormat = AVAudioFormat(
@@ -41,28 +85,35 @@ public final class NativeAudioEngine {
         ) else { return }
 
         guard let converter = AVAudioConverter(from: nativeFormat, to: targetFormat) else {
-            fatalError("Cannot create AVAudioConverter to 16kHz PCM")
+            throw NSError(domain: "FixOAudio", code: -2, userInfo: [NSLocalizedDescriptionKey: "Cannot create AVAudioConverter"])
         }
 
+        let ratio = targetFormat.sampleRate / nativeFormat.sampleRate
+
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nativeFormat) { [weak self] buffer, _ in
-            guard let self = self else { return }
+            guard let self = self, buffer.frameLength > 0 else { return }
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
             guard let convertedBuffer = AVAudioPCMBuffer(
                 pcmFormat: targetFormat,
-                frameCapacity: AVAudioFrameCount(targetFormat.sampleRate * 0.1)
+                frameCapacity: capacity
             ) else { return }
 
+            converter.reset()
             var error: NSError?
-            converter.convert(to: convertedBuffer, error: &error) { inNumPackets, outStatus in
+            var consumed = false
+            converter.convert(to: convertedBuffer, error: &error) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
                 outStatus.pointee = .haveData
                 return buffer
             }
 
-            if let channelData = convertedBuffer.int16ChannelData {
-                // A tap can be running and still deliver silence — that is what
-                // a denied or muted microphone looks like from here, and it is
-                // otherwise indistinguishable from a working one.
-                if !reportedSignal, convertedBuffer.frameLength > 0 {
-                    reportedSignal = true
+            if let channelData = convertedBuffer.int16ChannelData, convertedBuffer.frameLength > 0 {
+                if !self.reportedSignal {
+                    self.reportedSignal = true
                     let frames = Int(convertedBuffer.frameLength)
                     let samples = channelData[0]
                     var peak: Int16 = 0
@@ -82,6 +133,9 @@ public final class NativeAudioEngine {
     }
 
     public func stopCapture() {
+        isCapturing = false
+        restartWorkItem?.cancel()
+        restartWorkItem = nil
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
         reportedSignal = false

@@ -23,8 +23,12 @@ async def notes_is_open() -> bool:
     return await app_is_running(NOTES_APP_NAME)
 
 
+class NotesReadError(RuntimeError):
+    """Notes was not read. An empty notebook is a normal list, not this error."""
+
+
 async def _run_notes_script(script: str, timeout: float = 8.0, quiet: bool = False,
-                            allow_launch: bool = False) -> str:
+                            allow_launch: bool = False, raise_on_fail: bool = False) -> str:
     """
     Run an AppleScript against Notes.app.
 
@@ -40,10 +44,15 @@ async def _run_notes_script(script: str, timeout: float = 8.0, quiet: bool = Fal
     ok, stdout, stderr = await run_applescript(
         script, timeout=timeout, bridge_name="notes", quiet=quiet
     )
-    return stdout if ok else ""
+    if not ok:
+        if raise_on_fail:
+            raise NotesReadError("I could not read Notes, sir.")
+        return ""
+    return stdout or ""
 
 
-async def get_recent_notes(count: int = 10, limit: int | None = None, quiet: bool = False) -> list[dict]:
+async def get_recent_notes(count: int = 10, limit: int | None = None, quiet: bool = False,
+                           allow_launch: bool = False) -> list[dict]:
     """Get most recent notes (title + creation date)."""
     if limit is not None:
         count = limit
@@ -66,7 +75,9 @@ tell application "Notes"
     return output
 end tell
 '''
-    raw = await _run_notes_script(script, timeout=15, quiet=quiet)
+    raw = await _run_notes_script(
+        script, timeout=15, quiet=quiet, allow_launch=allow_launch, raise_on_fail=allow_launch,
+    )
     if not raw:
         return []
     notes = []
@@ -81,7 +92,7 @@ end tell
     return notes
 
 
-async def read_note(title_match: str) -> dict | None:
+async def read_note(title_match: str, allow_launch: bool = False) -> dict | None:
     """Read a note by title (partial match). Returns title + body."""
     escaped = title_match.replace('"', '\\"')
     script = f'''
@@ -101,7 +112,7 @@ tell application "Notes"
     return ""
 end tell
 '''
-    raw = await _run_notes_script(script, timeout=10)
+    raw = await _run_notes_script(script, timeout=10, allow_launch=allow_launch, raise_on_fail=allow_launch)
     if not raw or "|||" not in raw:
         return None
     title, _, body = raw.partition("|||")

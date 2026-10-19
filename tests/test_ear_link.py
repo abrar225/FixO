@@ -254,3 +254,34 @@ def test_a_new_utterance_gets_its_own_grace_window():
     gate.note_playback_start()
     clock.advance(0.1)
     assert gate.note_onset() is False, "and the next sentence gets its own grace"
+
+
+def test_bare_wake_utterance_keeps_ear_open_and_strips_prefix(stub):
+    """
+    Saying 'Hey, fix off.' alone must wake FixO and keep the ear hot rather than
+    sending 'Hey, fix off.' to the LLM as a command.
+    """
+    stub.daemon._events = [
+        {"type": "ready"},
+        {"type": "utterance_end", "text": "Hey, fix off."},
+        {"type": "utterance_end", "text": "Hey, fix off, zoom to Tokyo"},
+    ]
+    heard = []
+    woke = []
+
+    async def on_transcript(text):
+        heard.append(text)
+
+    async def on_wake():
+        woke.append(1)
+
+    async def run():
+        ear = EarLink(on_transcript=on_transcript, on_wake=on_wake)
+        await ear.start()
+        await asyncio.sleep(0.3)
+        await ear.stop()
+
+    asyncio.run(run())
+    assert woke == [1], "bare wake phrase must trigger on_wake"
+    assert heard == ["zoom to Tokyo"], f"expected cleaned command, got {heard}"
+

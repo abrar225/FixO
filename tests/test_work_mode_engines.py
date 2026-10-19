@@ -2,7 +2,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from work_mode import OllamaEngine, OpenCodeEngine, WorkSession
+from work_mode import (
+    AntigravityEngine,
+    GrokBuildEngine,
+    OllamaEngine,
+    OpenCodeEngine,
+    WorkSession,
+    detect_test_command,
+    select_default_engine,
+)
 
 
 class FakeProcess:
@@ -58,6 +66,61 @@ async def test_ollama_engine_replays_recent_history(monkeypatch):
     assert "USER REQUEST:\nsecond task" in compiled_prompt
     assert "USER: first task" in compiled_prompt
     assert "ASSISTANT: Done." in compiled_prompt
+
+
+def test_antigravity_and_grok_commands_name_their_binaries():
+    agy = AntigravityEngine("/tmp/pebble").command("/tmp/pebble", "add dark mode")
+    grok = GrokBuildEngine("/tmp/pebble").command("/tmp/pebble", "add dark mode")
+    assert "agy " in agy
+    assert "--project" in agy
+    assert "grok build" in grok
+
+
+def test_default_engine_prefers_opencode_then_antigravity(monkeypatch):
+    monkeypatch.setattr(
+        "work_mode.available_coding_engines",
+        lambda: {"opencode": False, "antigravity": True, "grok": True, "ollama": True},
+    )
+    assert select_default_engine() == "antigravity"
+
+
+def test_detect_test_command_reads_the_project(tmp_path):
+    assert detect_test_command(str(tmp_path)) is None
+    (tmp_path / "tests").mkdir()
+    assert detect_test_command(str(tmp_path)) == "pytest"
+
+
+@pytest.mark.anyio
+async def test_show_errors_and_run_tests_use_the_open_project(monkeypatch, tmp_path):
+    import work_mode
+    import fixo_actions
+
+    monkeypatch.setattr(work_mode, "SESSION_FILE", tmp_path / "session.json")
+    work_mode.reset_voice_session()
+    try:
+        project = tmp_path / "pebble"
+        project.mkdir()
+        (project / "pytest.ini").write_text("[pytest]\n")
+        session = work_mode.get_voice_session()
+        await session.start(str(project), "pebble", engine_name="opencode")
+        session.note_output("ok\nERROR import failed in app/main.py\nWARNING type mismatch\n")
+
+        errors = await fixo_actions.run({"action": "show_errors", "target": ""})
+        assert "import failed in app/main.py" in errors.text
+        assert "type mismatch" in errors.text
+
+        called: dict = {}
+
+        async def fake_checks(path):
+            called["path"] = path
+            return "The tests passed, sir."
+
+        monkeypatch.setattr(work_mode, "run_project_checks", fake_checks)
+        ran = await fixo_actions.run({"action": "run_tests", "target": ""})
+        assert called["path"] == str(project)
+        assert ran.text == "The tests passed, sir."
+    finally:
+        work_mode.reset_voice_session()
 
 
 @pytest.mark.anyio
@@ -127,10 +190,9 @@ async def test_session_watcher_detects_killed_process(tmp_path, monkeypatch):
     disp_after = registry.get(disp_id)
     assert disp_after["status"] == "killed"
 
-    # Verify listener was called
-    assert len(events) >= 1
-    assert events[0]["session_id"] == sess_id
-    assert events[0]["status"] == "killed"
+    # Verify listener was called for this session, not whichever other file is on disk.
+    ours = [event for event in events if event["session_id"] == sess_id]
+    assert ours and ours[0]["status"] == "killed"
 
     # Cleanup
     for f in SESSIONS_DIR.glob(f"{sess_id}*"):
