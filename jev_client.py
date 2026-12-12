@@ -35,7 +35,7 @@ from app.core.config import settings
 
 log = logging.getLogger("fixo.jev")
 
-DEFAULT_JEV_API_KEY = "xpl_7f9eed40d4a4bfd0870e625fbd873a96f231119b"
+DEFAULT_JEV_API_KEY = os.getenv("EXPERIENTIAL_API_KEY", "")
 DEFAULT_JEV_BASE_URL = "https://api.experientiallabs.ai/v1/systemone"
 DEFAULT_JEV_MODEL = "jev-latest"
 DEFAULT_JEV_TIMEOUT_S = 2.0
