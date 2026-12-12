@@ -1,3 +1,7 @@
+<img src=".github/project-cover.svg" width="100%" alt="FixO · A voice interface for macOS and developer workflows.">
+
+[App](app/) · [Native client](FixONative/) · [Upstream](https://github.com/ethanplusai/jarvis)
+
 > Fork of [ethanplusai/jarvis](https://github.com/ethanplusai/jarvis). See the [upstream history](https://github.com/ethanplusai/jarvis/commits/HEAD/) for the original development work.
 
 # FixO
