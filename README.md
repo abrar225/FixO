@@ -1,3 +1,5 @@
+> Fork of [ethanplusai/jarvis](https://github.com/ethanplusai/jarvis). See the [upstream history](https://github.com/ethanplusai/jarvis/commits/HEAD/) for the original development work.
+
 # FixO
 
 **Your Voice-First AI Companion & Autonomous Developer Workstation.**
